@@ -8,7 +8,7 @@ cargo-deny = "0.19.8"
 nushell    = "0.117.0"
 taplo      = "0.10.0"
 # Linker for Linux targets (see .cargo/config.toml); upstream ships Linux builds only.
-"github:davidlattimore/wild" = { version = "0.9.0", os = ["linux"] }
+"github:davidlattimore/wild" = { version = "0.11.0", os = ["linux"] }
 
 [env]
 _.file = ".env"
