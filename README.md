@@ -19,8 +19,6 @@ After the first release, prebuilt binaries for Linux (x86_64, musl), macOS (aarc
 "github:fundmarket/sift" = "1"
 ```
 
-The repository is private, so mise needs a `GITHUB_TOKEN` with read access to it.
-
 ## Releasing
 
 Run `mise run release` on an up-to-date, clean `main`. It tags `HEAD` as `v(N+1)`, where `vN` is the latest release tag on `origin`, and pushes the tag. The pushed tag triggers a workflow that builds the binaries and publishes them as a GitHub release.
