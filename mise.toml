@@ -1,0 +1,49 @@
+[settings]
+lockfile = true
+
+[tools]
+# Prebuilt binaries only: `cargo:` tools compile from source on every cache
+# miss, which takes ~20 minutes on Windows CI runners.
+cargo-deny = "0.19.8"
+nushell    = "0.117.0"
+taplo      = "0.10.0"
+# Linker for Linux targets (see .cargo/config.toml); upstream ships Linux builds only.
+"github:davidlattimore/wild" = { version = "0.9.0", os = ["linux"] }
+
+[env]
+_.file = ".env"
+
+[tasks.build]
+run = "cargo build --release --all-features"
+
+[tasks.test]
+run = "cargo test --quiet --all-features"
+
+[tasks.fmt]
+run = ["cargo +nightly fmt --all --quiet", "RUST_LOG=warn taplo fmt"]
+
+[tasks.clippy]
+run = "cargo clippy --quiet --all-targets --all-features -- -D warnings"
+
+[tasks.audit]
+run = "cargo deny check advisories bans licenses"
+
+[tasks.check]
+run = "cargo check"
+
+[tasks.ci]
+depends = ["check", "fmt", "clippy", "audit"]
+
+[tasks.release]
+description = "Tag HEAD of main as the next vN release and push the tag"
+run         = "nu scripts/release.nu"
+
+[tasks.fix]
+run = [
+  "cargo check --quiet",
+  "cargo clippy --quiet --all-targets --fix --allow-dirty --allow-staged --no-deps",
+  "cargo +nightly fmt --quiet --all",
+  "cargo test --quiet --no-fail-fast --all-features",
+  "cargo doc --quiet --no-deps",
+  "RUST_LOG=warn taplo fmt",
+]

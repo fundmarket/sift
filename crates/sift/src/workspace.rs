@@ -1,0 +1,475 @@
+use crate::config::Config;
+use crate::config::PackageConfig;
+use crate::tsconfig;
+use crate::tsconfig::Output;
+use anyhow::Context;
+use anyhow::bail;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+
+pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// Root-level files in a package that a tool loads by convention.
+const CONFIG_FILE_PREFIXES: &[&str] = &["vite.config.", "vitest.config.", "tailwind.config."];
+
+#[derive(Debug)]
+pub struct Workspace {
+    pub root: PathBuf,
+    pub packages: Vec<Package>,
+}
+
+#[derive(Debug)]
+pub struct Package {
+    pub name: String,
+    pub dir: PathBuf,
+    pub manifest: PathBuf,
+    /// `dependencies` and `devDependencies`.
+    pub declared: BTreeSet<String>,
+    /// Modules other packages import this package through, by subpath (`"."`, `"./admin"`).
+    pub public_entries: BTreeMap<String, PathBuf>,
+    /// Modules run directly (scripts, `index.html`, tests, tool configs), whose
+    /// exports nobody imports.
+    pub run_entries: BTreeSet<PathBuf>,
+    pub files: Vec<PathBuf>,
+    /// Where `tsc` writes the sources, from the tsconfig files.
+    pub outputs: Vec<Output>,
+    /// Packages named outside of imports: tsconfig `types`/`extends`, CSS
+    /// `@import`/`@plugin`, and commands in `scripts`.
+    pub implicit_uses: BTreeSet<String>,
+    pub ignore_dependencies: BTreeSet<String>,
+}
+
+impl Workspace {
+    pub fn load(root: &Path, config: &Config) -> anyhow::Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("resolving {}", root.display()))?;
+        let manifest = read_json(&root.join("package.json"))?;
+        let Some(globs) = manifest.get("workspaces").and_then(Value::as_array) else {
+            bail!(
+                "{}: no \"workspaces\" array",
+                root.join("package.json").display()
+            );
+        };
+
+        let mut dirs = Vec::new();
+        for glob in globs.iter().filter_map(Value::as_str) {
+            if let Some(parent) = glob.strip_suffix("/*") {
+                let mut children: Vec<_> = std::fs::read_dir(root.join(parent))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.join("package.json").is_file())
+                    .collect();
+                children.sort();
+                dirs.extend(children);
+            } else {
+                dirs.push(root.join(glob));
+            }
+        }
+
+        let mut packages = Vec::new();
+        for dir in dirs {
+            packages.push(Package::load(&root, &dir, config)?);
+        }
+        for name in config.packages.keys() {
+            if !packages.iter().any(|p| &p.name == name) {
+                bail!("sift.toml names package {name:?}, which is not in the workspace");
+            }
+        }
+        Ok(Self { root, packages })
+    }
+
+    pub fn package(&self, name: &str) -> Option<&Package> {
+        self.packages.iter().find(|p| p.name == name)
+    }
+
+    pub fn package_of(&self, file: &Path) -> Option<usize> {
+        self.packages.iter().position(|p| file.starts_with(&p.dir))
+    }
+
+    pub fn relative<'a>(&self, path: &'a Path) -> &'a Path {
+        path.strip_prefix(&self.root).unwrap_or(path)
+    }
+}
+
+impl Package {
+    fn load(root: &Path, dir: &Path, config: &Config) -> anyhow::Result<Self> {
+        let manifest_path = dir.join("package.json");
+        let manifest = read_json(&manifest_path)?;
+        let name = manifest
+            .get("name")
+            .and_then(Value::as_str)
+            .with_context(|| format!("{}: no \"name\"", manifest_path.display()))?
+            .to_string();
+        let package_config = config.packages.get(&name).cloned().unwrap_or_default();
+
+        let declared: BTreeSet<String> = ["dependencies", "devDependencies"]
+            .iter()
+            .filter_map(|key| manifest.get(*key).and_then(Value::as_object))
+            .flat_map(|deps| deps.keys().cloned())
+            .collect();
+
+        let tsconfigs = tsconfig::load(dir)?;
+        let outputs = tsconfigs.outputs;
+        let walked = walk(dir, &outputs)?;
+        let files = with_extensions(&walked, SOURCE_EXTENSIONS);
+        let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
+
+        let resolve_path = |path: &str| source_for_output(dir, path, &outputs, &file_set);
+        let public_entries = public_entries(&manifest, resolve_path);
+        let scripts: Vec<String> = manifest
+            .get("scripts")
+            .and_then(Value::as_object)
+            .map_or_default(|s| {
+                s.values()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+        let run_entries = run_entries(dir, &scripts, &files, &package_config, resolve_path)?;
+
+        let mut implicit_uses = tsconfigs.packages;
+        script_commands(root, dir, &scripts, &declared, &mut implicit_uses);
+        css_uses(&with_extensions(&walked, &["css"]), &mut implicit_uses)?;
+
+        Ok(Self {
+            name,
+            dir: dir.to_path_buf(),
+            manifest: manifest_path,
+            declared,
+            public_entries,
+            run_entries,
+            files,
+            outputs,
+            implicit_uses,
+            ignore_dependencies: package_config.ignore_dependencies.into_iter().collect(),
+        })
+    }
+
+    /// The module behind `import "<name>/<subpath>"`.
+    pub fn entry_for(&self, subpath: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+        if let Some(entry) = self.public_entries.get(subpath) {
+            return Some(entry.clone());
+        }
+        let rest = subpath.strip_prefix("./")?;
+        source_for_output(&self.dir, rest, &self.outputs, files)
+    }
+}
+
+fn public_entries(
+    manifest: &Value,
+    resolve_path: impl Fn(&str) -> Option<PathBuf>,
+) -> BTreeMap<String, PathBuf> {
+    let mut entries = BTreeMap::new();
+    if let Some(main) = manifest.get("main").and_then(Value::as_str)
+        && let Some(path) = resolve_path(main)
+    {
+        entries.insert(".".to_string(), path);
+    }
+    match manifest.get("exports") {
+        Some(Value::String(target)) => {
+            if let Some(path) = resolve_path(target) {
+                entries.insert(".".to_string(), path);
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (subpath, target) in map {
+                if let Some(path) = export_target(target).and_then(&resolve_path) {
+                    entries.insert(subpath.clone(), path);
+                }
+            }
+        }
+        _ => {}
+    }
+    entries
+}
+
+/// The path an `exports` entry points at, preferring the TypeScript sources.
+fn export_target(target: &Value) -> Option<&str> {
+    match target {
+        Value::String(s) => Some(s),
+        Value::Object(conditions) => ["types", "import", "default", "require"]
+            .iter()
+            .find_map(|c| conditions.get(*c).and_then(export_target)),
+        _ => None,
+    }
+}
+
+/// The source behind a path in a manifest or a script, which often names the
+/// compiled output (`dist/x.js`) rather than the source (`src/x.ts`).
+fn source_for_output(
+    dir: &Path,
+    path: &str,
+    outputs: &[Output],
+    files: &BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    let path = normalize(&dir.join(path));
+    std::iter::once(path.clone())
+        .chain(outputs.iter().filter_map(|o| o.source_of(&path)))
+        .find_map(|candidate| resolve_file(&candidate, files))
+}
+
+/// A file path as written in an import or a script, with TypeScript's
+/// extension substitution (`./x.js` for `./x.ts`) and index lookup.
+pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    let base_str = base.to_string_lossy();
+    let mut candidates = Vec::new();
+    for (js, ts) in [
+        (".js", &[".ts", ".tsx"][..]),
+        (".jsx", &[".tsx"]),
+        (".mjs", &[".mts"]),
+        (".cjs", &[".cts"]),
+    ] {
+        if let Some(stem) = base_str.strip_suffix(js) {
+            candidates.extend(ts.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))));
+        }
+    }
+    candidates.push(base.to_path_buf());
+    for ext in [".ts", ".tsx", ".d.ts", ".js", ".jsx"] {
+        candidates.push(PathBuf::from(format!("{base_str}{ext}")));
+    }
+    for index in ["index.ts", "index.tsx", "index.js"] {
+        candidates.push(base.join(index));
+    }
+    candidates.into_iter().find(|c| files.contains(c))
+}
+
+fn run_entries(
+    dir: &Path,
+    scripts: &[String],
+    files: &[PathBuf],
+    config: &PackageConfig,
+    resolve_path: impl Fn(&str) -> Option<PathBuf>,
+) -> anyhow::Result<BTreeSet<PathBuf>> {
+    let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
+    let mut entries = BTreeSet::new();
+
+    for token in scripts.iter().flat_map(|s| tokens(s)) {
+        if let Some(path) = resolve_path(token) {
+            entries.insert(path);
+        }
+    }
+
+    let html = dir.join("index.html");
+    if html.is_file() {
+        let text = std::fs::read_to_string(&html)?;
+        for src in attribute_values(&text, "src=") {
+            if let Some(path) = resolve_path(src.trim_start_matches('/')) {
+                entries.insert(path);
+            }
+        }
+    }
+
+    for file in files {
+        let relative = file.strip_prefix(dir).unwrap_or(file);
+        let in_tests_root = relative.parent() == Some(Path::new("tests"));
+        let is_config = relative.parent() == Some(Path::new(""))
+            && relative
+                .to_str()
+                .is_some_and(|f| CONFIG_FILE_PREFIXES.iter().any(|p| f.starts_with(p)));
+        if in_tests_root || is_config || is_declaration(file) {
+            entries.insert(file.clone());
+        }
+    }
+
+    for entry in &config.entries {
+        let Some(path) = resolve_file(&normalize(&dir.join(entry)), &file_set) else {
+            bail!("sift.toml: entry {entry:?} not found in {}", dir.display());
+        };
+        entries.insert(path);
+    }
+    Ok(entries)
+}
+
+pub fn is_declaration(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|p| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts"))
+}
+
+fn tokens(script: &str) -> impl Iterator<Item = &str> {
+    script
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .map(|t| t.trim_matches(|c| c == '\'' || c == '"'))
+        .filter(|t| !t.is_empty())
+}
+
+/// Dependencies run from `scripts`, either by one of their binaries
+/// (`tsc` → `typescript`) or by name (`node --import tsx`).
+fn script_commands(
+    root: &Path,
+    dir: &Path,
+    scripts: &[String],
+    declared: &BTreeSet<String>,
+    uses: &mut BTreeSet<String>,
+) {
+    let words: BTreeSet<&str> = scripts.iter().flat_map(|s| tokens(s)).collect();
+    for dep in declared {
+        let bins = binaries(root, dir, dep);
+        if words.contains(dep.as_str()) || bins.iter().any(|b| words.contains(b.as_str())) {
+            uses.insert(dep.clone());
+        }
+    }
+}
+
+fn binaries(root: &Path, dir: &Path, dep: &str) -> Vec<String> {
+    let manifest = [dir, root]
+        .iter()
+        .map(|d| d.join("node_modules").join(dep).join("package.json"))
+        .find(|p| p.is_file())
+        .and_then(|p| read_json(&p).ok());
+    let unscoped = dep.rsplit('/').next().unwrap_or(dep).to_string();
+    match manifest.as_ref().and_then(|m| m.get("bin")) {
+        Some(Value::Object(bins)) => bins.keys().cloned().collect(),
+        _ => vec![unscoped],
+    }
+}
+
+fn css_uses(css: &[PathBuf], uses: &mut BTreeSet<String>) -> anyhow::Result<()> {
+    for file in css {
+        let text = std::fs::read_to_string(file)?;
+        for at_rule in ["@import", "@plugin"] {
+            for rest in text.split(at_rule).skip(1) {
+                let rest = rest.trim_start();
+                let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                    continue;
+                };
+                if let Some(spec) = rest[1..].split(quote).next()
+                    && is_bare(spec)
+                {
+                    uses.insert(package_name(spec).to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn attribute_values<'a>(text: &'a str, attribute: &str) -> Vec<&'a str> {
+    text.split(attribute)
+        .skip(1)
+        .filter_map(|rest| {
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            rest[1..].split(quote).next()
+        })
+        .collect()
+}
+
+/// Every file in the package except those `.gitignore` excludes, dependencies
+/// and compiled output.
+fn walk(dir: &Path, outputs: &[Output]) -> anyhow::Result<Vec<PathBuf>> {
+    let out_dirs: Vec<PathBuf> = outputs.iter().map(|o| o.out_dir.clone()).collect();
+    let walker = ignore::WalkBuilder::new(dir)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .filter_entry(move |entry| {
+            entry.file_name() != "node_modules" && !out_dirs.iter().any(|d| d == entry.path())
+        })
+        .build();
+    let mut files = Vec::new();
+    for entry in walker {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            files.push(entry.into_path());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn with_extensions(files: &[PathBuf], extensions: &[&str]) -> Vec<PathBuf> {
+    files
+        .iter()
+        .filter(|f| {
+            f.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| extensions.contains(&e))
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn read_json(path: &Path) -> anyhow::Result<Value> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Lexically resolves `.` and `..`; does not follow symlinks.
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn is_bare(specifier: &str) -> bool {
+    !specifier.starts_with('.') && !specifier.starts_with('/') && !specifier.contains(':')
+}
+
+/// `@scope/name/sub` → `@scope/name`, `name/sub` → `name`.
+pub fn package_name(specifier: &str) -> &str {
+    let mut parts = specifier.splitn(3, '/');
+    let first = parts.next().unwrap_or_default();
+    let end = if first.starts_with('@') {
+        parts
+            .next()
+            .map_or(first.len(), |second| first.len() + 1 + second.len())
+    } else {
+        first.len()
+    };
+    &specifier[..end]
+}
+
+/// `luxon` → `@types/luxon`, `@koa/router` → `@types/koa__router`.
+pub fn types_package(name: &str) -> String {
+    match name.strip_prefix('@') {
+        Some(scoped) => format!("@types/{}", scoped.replace('/', "__")),
+        None => format!("@types/{name}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_names() {
+        assert_eq!(package_name("luxon"), "luxon");
+        assert_eq!(package_name("vite/client"), "vite");
+        assert_eq!(package_name("@sentry/node"), "@sentry/node");
+        assert_eq!(package_name("@fundmarket/trpc/admin"), "@fundmarket/trpc");
+        assert_eq!(types_package("@koa/router"), "@types/koa__router");
+    }
+
+    #[test]
+    fn script_tokens() {
+        let t: Vec<_> =
+            tokens("node --watch --import tsx --import ./src/instrument.ts ./src/index.ts && tsc")
+                .collect();
+        assert_eq!(
+            t,
+            [
+                "node",
+                "--watch",
+                "--import",
+                "tsx",
+                "--import",
+                "./src/instrument.ts",
+                "./src/index.ts",
+                "tsc"
+            ]
+        );
+    }
+}
