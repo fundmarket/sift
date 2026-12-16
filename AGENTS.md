@@ -13,6 +13,7 @@ The following is an overview of the contents of this workspace. Make sure to upd
 - `.cargo/config.toml` — cargo build config
 - `.vscode/settings.json` — editor settings
 - `README.md` — installation, release and usage notes for humans
+- `LICENSE` — MIT license text; matches `license` in `Cargo.toml`
 - `SKILL.md` — agent skill describing how to *use* the `sift` binary (what it reports, `sift.toml`, exit codes)
 - `scripts/release.nu` — Nushell release script run via `mise run release`: tags `HEAD` of a clean `main` that matches `origin/main` as `v(N+1)` after the latest `vN` tag on `origin` and pushes the tag, which triggers `on_tag_release.yml`
 - `.github/` — `dependabot.yml` and CI `workflows/` (checks, tests, builds; `on_tag_release.yml` publishes a GitHub release on `v*` tags; `on_schedule.yml` runs `cargo deny check advisories` daily and on `workflow_dispatch`)
