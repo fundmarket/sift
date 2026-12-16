@@ -13,14 +13,14 @@ The following is an overview of the contents of this workspace. Make sure to upd
 - `.cargo/config.toml` — cargo build config
 - `.vscode/settings.json` — editor settings
 - `README.md` — installation, release and usage notes for humans
-- `SKILL.md` — agent skill describing how to *use* the `lopper` binary (what it reports, `lopper.toml`, exit codes)
+- `SKILL.md` — agent skill describing how to *use* the `sift` binary (what it reports, `sift.toml`, exit codes)
 - `scripts/release.nu` — Nushell release script run via `mise run release`: tags `HEAD` of a clean `main` that matches `origin/main` as `v(N+1)` after the latest `vN` tag on `origin` and pushes the tag, which triggers `on_tag_release.yml`
 - `.github/` — `dependabot.yml` and CI `workflows/` (checks, tests, builds; `on_tag_release.yml` publishes a GitHub release on `v*` tags; `on_schedule.yml` runs `cargo deny check advisories` daily and on `workflow_dispatch`)
-- `crates/lopper/` — the `lopper` binary (Clap-derived)
-  - `build.rs` — sets `LOPPER_VERSION` to `<BUILD_VERSION or dev> (<git hash>)` for `--version`; reruns when `BUILD_VERSION`, `HEAD`, the current branch ref or `packed-refs` changes (worktree-aware)
+- `crates/sift/` — the `sift` binary (Clap-derived)
+  - `build.rs` — sets `SIFT_VERSION` to `<BUILD_VERSION or dev> (<git hash>)` for `--version`; reruns when `BUILD_VERSION`, `HEAD`, the current branch ref or `packed-refs` changes (worktree-aware)
   - `src/main.rs` — argument parsing (`--root`, `--config`), report printing and exit codes (0 clean, 1 findings, 2 error)
-  - `src/config.rs` — `lopper.toml`: per-package `entries` and `ignore-dependencies`
-  - `src/workspace.rs` — loads the npm workspace: packages from the root `package.json` `workspaces`, their declared dependencies, public entries (`main`/`exports`), run entries (files named in `scripts`, `index.html` `src=`, `tests/*`, tool configs, declaration files, `lopper.toml` entries) and packages used outside imports (scripts, CSS `@import`/`@plugin`)
+  - `src/config.rs` — `sift.toml`: per-package `entries` and `ignore-dependencies`
+  - `src/workspace.rs` — loads the npm workspace: packages from the root `package.json` `workspaces`, their declared dependencies, public entries (`main`/`exports`), run entries (files named in `scripts`, `index.html` `src=`, `tests/*`, tool configs, declaration files, `sift.toml` entries) and packages used outside imports (scripts, CSS `@import`/`@plugin`)
   - `src/tsconfig.rs` — reads each package's `tsconfig*.json` (following `extends`) for `outDir`/`rootDir`, to map compiled paths back to sources, and for packages named by `types`/`extends`
   - `src/parse.rs` — parses one module with oxc into imports, exports, re-exports and requests
   - `src/analyze.rs` — resolves imports, walks the module graph from the entries and builds the `Report` (unused files, exports and dependencies; unlisted dependencies; unresolved imports)

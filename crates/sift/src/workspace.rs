@@ -77,7 +77,7 @@ impl Workspace {
         }
         for name in config.packages.keys() {
             if !packages.iter().any(|p| &p.name == name) {
-                bail!("lopper.toml names package {name:?}, which is not in the workspace");
+                bail!("sift.toml names package {name:?}, which is not in the workspace");
             }
         }
         Ok(Self { root, packages })
@@ -278,10 +278,7 @@ fn run_entries(
 
     for entry in &config.entries {
         let Some(path) = resolve_file(&normalize(&dir.join(entry)), &file_set) else {
-            bail!(
-                "lopper.toml: entry {entry:?} not found in {}",
-                dir.display()
-            );
+            bail!("sift.toml: entry {entry:?} not found in {}", dir.display());
         };
         entries.insert(path);
     }

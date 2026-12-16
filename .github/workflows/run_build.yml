@@ -64,7 +64,7 @@ jobs:
       - name: Build executable
         run: cargo build --release --target ${{ matrix.target }}
         env:
-          # Reported by `lopper --version`; unset (prints `dev`) outside tag builds.
+          # Reported by `sift --version`; unset (prints `dev`) outside tag builds.
           BUILD_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 
       - name: Build archive (linux/darwin)
@@ -75,8 +75,8 @@ jobs:
           cp "${{ env.BIN }}" "${{ env.DIST }}"
           tar czf "${{ env.DIST }}${{ matrix.archive }}" "${{ env.DIST }}"
         env:
-          BIN: target/${{ matrix.target }}/release/lopper
-          DIST: lopper-${{ matrix.target }}-${{ inputs.version }}
+          BIN: target/${{ matrix.target }}/release/sift
+          DIST: sift-${{ matrix.target }}-${{ inputs.version }}
 
       - name: Build archive (windows)
         if: contains(matrix.target, 'windows')
@@ -86,8 +86,8 @@ jobs:
           cp "${{ env.BIN }}" "${{ env.DIST }}"
           7z a "${{ env.DIST }}${{ matrix.archive }}" "${{ env.DIST }}"
         env:
-          BIN: target/${{ matrix.target }}/release/lopper.exe
-          DIST: lopper-${{ matrix.target }}-${{ inputs.version }}
+          BIN: target/${{ matrix.target }}/release/sift.exe
+          DIST: sift-${{ matrix.target }}-${{ inputs.version }}
 
       - name: Upload archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -96,4 +96,4 @@ jobs:
           path: "${{ env.DIST }}${{ matrix.archive }}"
           if-no-files-found: error
         env:
-          DIST: lopper-${{ matrix.target }}-${{ inputs.version }}
+          DIST: sift-${{ matrix.target }}-${{ inputs.version }}

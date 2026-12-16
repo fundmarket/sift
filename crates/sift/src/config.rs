@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// `lopper.toml` at the workspace root. Everything here covers what the
+/// `sift.toml` at the workspace root. Everything here covers what the
 /// manifests cannot tell: entry points run by deploys, and packages loaded
 /// without an import.
 #[derive(Debug, Default, Deserialize)]

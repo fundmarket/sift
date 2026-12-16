@@ -11,7 +11,7 @@ fn main() {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "dev".to_owned());
-    println!("cargo:rustc-env=LOPPER_VERSION={version} ({hash})");
+    println!("cargo:rustc-env=SIFT_VERSION={version} ({hash})");
     println!("cargo:rerun-if-env-changed=BUILD_VERSION");
 
     println!("cargo:rerun-if-changed=build.rs");

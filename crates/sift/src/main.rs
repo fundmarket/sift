@@ -2,7 +2,7 @@
 //!
 //! Every module reachable from a package entry point (`main`/`exports`, files
 //! run by `scripts`, `index.html`, `tests/*.ts`, tool configs and the `entries`
-//! in `lopper.toml`) is parsed; a file nothing reaches is unused, an export
+//! in `sift.toml`) is parsed; a file nothing reaches is unused, an export
 //! no reachable module imports (and its own module doesn't reference) is
 //! unused, and a declared dependency no reachable module of its package names
 //! is unused.
@@ -24,13 +24,13 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     about = "Find unused files, exports and dependencies in an npm workspace",
-    version = env!("LOPPER_VERSION")
+    version = env!("SIFT_VERSION")
 )]
 struct Args {
     /// Workspace root, holding the root `package.json`.
     #[arg(long, default_value = ".")]
     root: PathBuf,
-    /// Defaults to `lopper.toml` in the workspace root.
+    /// Defaults to `sift.toml` in the workspace root.
     #[arg(long)]
     config: Option<PathBuf>,
 }
@@ -50,7 +50,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     let config_path = args
         .config
         .clone()
-        .unwrap_or_else(|| args.root.join("lopper.toml"));
+        .unwrap_or_else(|| args.root.join("sift.toml"));
     let config = Config::load(&config_path)?;
     let workspace = Workspace::load(&args.root, &config)?;
     let report = analyze(&workspace)?;

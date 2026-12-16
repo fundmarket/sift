@@ -1,5 +1,5 @@
 [package]
-name                   = "lopper"
+name                   = "sift"
 version                = "0.1.0"
 description            = "Find unused files, exports and dependencies in an npm workspace"
 edition.workspace      = true
@@ -12,7 +12,7 @@ rust-version.workspace = true
 workspace = true
 
 [[bin]]
-name = "lopper"
+name = "sift"
 path = "src/main.rs"
 
 [dependencies]
