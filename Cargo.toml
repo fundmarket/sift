@@ -26,6 +26,7 @@ toml          = { version = "1.2.3" }
 
 [workspace.lints.rust]
 future_incompatible       = { level = "warn", priority = -1 }
+linker_messages           = "allow"                           # wild and clang report unsupported flags on stderr
 nonstandard_style         = { level = "warn", priority = -1 }
 rust_2018_idioms          = { level = "warn", priority = -1 }
 unsafe_code               = "deny"
