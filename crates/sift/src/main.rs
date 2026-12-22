@@ -11,6 +11,7 @@ mod config;
 mod css;
 #[cfg(test)]
 mod fixture;
+mod installed;
 mod members;
 mod parse;
 mod quoted;
@@ -24,6 +25,7 @@ use crate::analyze::Located;
 use crate::analyze::Report;
 use crate::analyze::analyze;
 use crate::config::Config;
+use crate::installed::missing_warning;
 use crate::workspace::Workspace;
 use anyhow::Context;
 use clap::Parser;
@@ -63,6 +65,9 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         None => Config::load_if_present(&args.root.join("sift.toml"))?,
     };
     let workspace = Workspace::load(&args.root, &config)?;
+    if let Some(warning) = missing_warning(&workspace.missing_dependencies()) {
+        eprintln!("warning: {warning}");
+    }
     let report = analyze(&workspace)?;
 
     match write_report(&mut std::io::stdout().lock(), &workspace, &report) {

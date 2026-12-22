@@ -98,6 +98,7 @@ fn every_kind_of_finding_has_a_section() {
             "export function used() {}\nexport const first = 1;\nexport const second = 2;\n",
         ),
         ("app/src/orphan.ts", "console.log(1);\n"),
+        ("node_modules/left-pad/package.json", "{}"),
     ]);
 
     let main = native("app/src/main.ts");
@@ -124,6 +125,21 @@ Unresolved imports (1)
 "
     );
     assert_output(&sift(dir.path()).output().unwrap(), 1, &expected, "");
+}
+
+#[test]
+fn missing_dependencies_are_warned_about_on_stderr() {
+    let dir = workspace(&[
+        ROOT_MANIFEST,
+        (
+            "app/package.json",
+            r#"{ "name": "app", "main": "src/main.ts", "dependencies": { "left-pad": "1.0.0" } }"#,
+        ),
+        ("app/src/main.ts", "import \"left-pad\";\n"),
+    ]);
+
+    let warning = "warning: 1 declared dependency is not installed, so uses of its commands in scripts may be missed: left-pad\n";
+    assert_output(&sift(dir.path()).output().unwrap(), 0, "", warning);
 }
 
 #[test]

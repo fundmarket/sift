@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::config::PackageConfig;
 use crate::css::Stylesheet;
+use crate::installed::installed_manifest;
 use crate::members::package_dirs;
 use crate::quoted::quoted;
 use crate::resolve::Output;
@@ -109,6 +110,21 @@ impl Workspace {
     pub fn module_at(&self, path: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
         let package = &self.packages[self.package_of(path)?];
         source_for_output(&package.dir, path.to_str()?, &package.outputs, files)
+    }
+
+    /// Declared dependencies whose commands are unknown, as they aren't installed.
+    pub fn missing_dependencies(&self) -> BTreeSet<&str> {
+        self.packages
+            .iter()
+            .flat_map(|package| {
+                package
+                    .declared
+                    .difference(&package.ignore_dependencies)
+                    .filter(|dep| installed_manifest(&self.root, &package.dir, dep).is_none())
+            })
+            .map(String::as_str)
+            .filter(|dep| self.package(dep).is_none())
+            .collect()
     }
 
     pub fn relative<'a>(&self, path: &'a Path) -> &'a Path {
@@ -402,11 +418,7 @@ fn script_commands(
 }
 
 fn binaries(root: &Path, dir: &Path, dep: &str) -> Vec<String> {
-    let manifest = [dir, root]
-        .iter()
-        .map(|d| d.join("node_modules").join(dep).join("package.json"))
-        .find(|p| p.is_file())
-        .and_then(|p| read_json(&p).ok());
+    let manifest = installed_manifest(root, dir, dep).and_then(|p| read_json(&p).ok());
     let unscoped = dep.rsplit('/').next().unwrap_or(dep).to_string();
     match manifest.as_ref().and_then(|m| m.get("bin")) {
         Some(Value::Object(bins)) => bins.keys().cloned().collect(),
@@ -531,6 +543,64 @@ mod tests {
 
             assert!(format!("{error:#}").contains(file), "{error:#}");
         }
+    }
+
+    #[test]
+    fn missing_dependencies_are_installed_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        write_files(
+            dir.path(),
+            &[
+                ("node_modules/above/package.json", "{}"),
+                ("repo/node_modules/hoisted/package.json", "{}"),
+                ("repo/packages/node_modules/between/package.json", "{}"),
+                ("repo/packages/a/node_modules/@x/own/package.json", "{}"),
+                ("repo/package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                (
+                    "repo/packages/a/package.json",
+                    r#"{
+                        "name": "a",
+                        "dependencies": { "above": "1", "hoisted": "1", "between": "1", "@x/own": "1", "b": "*" },
+                        "devDependencies": { "gone": "1", "ignored": "1" },
+                        "peerDependencies": { "peer": "1" }
+                    }"#,
+                ),
+                (
+                    "repo/packages/b/package.json",
+                    r#"{ "name": "b", "dependencies": { "@x/own": "1", "gone": "1" } }"#,
+                ),
+            ],
+        );
+        let config = toml::from_str("[package.a]\nignore-dependencies = [\"ignored\"]\n").unwrap();
+
+        let workspace = Workspace::load(&root, &config).unwrap();
+
+        let missing: Vec<_> = workspace.missing_dependencies().into_iter().collect();
+        assert_eq!(missing, ["@x/own", "gone"]);
+    }
+
+    #[test]
+    fn scripts_run_binaries_installed_above_the_package() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "group/node_modules/typescript/package.json",
+                    r#"{ "bin": { "tsc": "bin/tsc" } }"#,
+                ),
+                ("package.json", r#"{ "workspaces": ["group/a"] }"#),
+                (
+                    "group/a/package.json",
+                    r#"{ "name": "a", "scripts": { "b": "tsc" }, "devDependencies": { "typescript": "1" } }"#,
+                ),
+            ],
+        );
+
+        let workspace = Workspace::load(dir.path(), &Config::default()).unwrap();
+
+        assert!(workspace.packages[0].implicit_uses.contains("typescript"));
     }
 
     #[test]
