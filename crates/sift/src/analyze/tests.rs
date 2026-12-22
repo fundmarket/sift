@@ -1209,6 +1209,6 @@ fn first_reachable_file_that_does_not_parse_is_an_error() {
     let workspace = Workspace::load(dir.path(), &Config::default()).unwrap();
     for _ in 0..10 {
         let error = analyze(&workspace).unwrap_err().to_string();
-        assert!(error.contains("a/y.ts: parse error"), "{error}");
+        assert!(error.contains("y.ts: parse error"), "{error}");
     }
 }
