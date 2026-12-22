@@ -49,12 +49,10 @@ pub struct Package {
     exports: Option<Subpaths>,
     /// `#name` specifiers the package's own modules may import.
     pub imports: Subpaths,
-    /// Modules other packages import this package through.
-    pub public_entries: BTreeSet<PathBuf>,
     /// Modules run directly (`bin`, `index.html`, tests, tool configs, `sift.toml`
     /// entries), whose exports nobody imports.
     pub run_entries: BTreeSet<PathBuf>,
-    pub files: Vec<PathBuf>,
+    pub files: BTreeSet<PathBuf>,
     /// Where `tsc` writes the sources, from the tsconfig files.
     pub outputs: Vec<Output>,
     /// Import aliases, from the tsconfig files.
@@ -141,10 +139,9 @@ impl Package {
         let tsconfigs = tsconfig::load(dir)?;
         let outputs = tsconfigs.outputs;
         let walked = walk(dir, &outputs, package_dirs)?;
-        let files = with_extensions(&walked, SOURCE_EXTENSIONS);
-        let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
+        let files: BTreeSet<PathBuf> = with_extensions(&walked, SOURCE_EXTENSIONS).collect();
 
-        let resolve_path = |path: &str| source_for_output(dir, path, &outputs, &file_set);
+        let resolve_path = |path: &str| source_for_output(dir, path, &outputs, &files);
         let main = manifest
             .get("main")
             .and_then(Value::as_str)
@@ -166,14 +163,14 @@ impl Package {
                     .collect()
             });
         let mut run_entries =
-            run_entries(dir, &file_set, &package_config, &config.path, resolve_path)?;
+            run_entries(dir, &files, &package_config, &config.path, resolve_path)?;
         run_entries.extend(bin_targets(&manifest).into_iter().filter_map(resolve_path));
 
         let mut implicit_uses = tsconfigs.packages;
         script_commands(root, dir, &scripts, &declared, &mut implicit_uses);
-        css_uses(&with_extensions(&walked, &["css"]), &mut implicit_uses)?;
+        css_uses(with_extensions(&walked, &["css"]), &mut implicit_uses)?;
 
-        let mut package = Self {
+        Ok(Self {
             name,
             dir: dir.to_path_buf(),
             manifest: manifest_path,
@@ -183,20 +180,18 @@ impl Package {
             main_alternatives,
             exports,
             imports,
-            public_entries: BTreeSet::new(),
             run_entries,
             files,
             outputs,
             paths: tsconfigs.paths,
             implicit_uses,
             ignore_dependencies: package_config.ignore_dependencies.into_iter().collect(),
-        };
-        package.public_entries = package.find_public_entries(&file_set);
-        Ok(package)
+        })
     }
 
-    fn find_public_entries(&self, files: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
-        let main = self.find_module(self.main.as_slice(), files);
+    /// Modules other packages import this package through.
+    pub fn public_entries(&self) -> BTreeSet<PathBuf> {
+        let main = self.find_module(self.main.as_slice(), &self.files);
         let exported = self
             .exports
             .iter()
@@ -208,7 +203,7 @@ impl Package {
                     .flat_map(|name| exports.subpaths_naming(&name));
                 exports.keys().map(str::to_string).chain(matched)
             })
-            .filter_map(|subpath| self.find_module(&self.targets(&subpath), files));
+            .filter_map(|subpath| self.find_module(&self.targets(&subpath), &self.files));
         main.into_iter().chain(exported).collect()
     }
 
@@ -393,9 +388,9 @@ fn binaries(root: &Path, dir: &Path, dep: &str) -> Vec<String> {
     }
 }
 
-fn css_uses(css: &[PathBuf], uses: &mut BTreeSet<String>) -> anyhow::Result<()> {
+fn css_uses(css: impl Iterator<Item = PathBuf>, uses: &mut BTreeSet<String>) -> anyhow::Result<()> {
     for file in css {
-        let text = read_text(file)?;
+        let text = read_text(&file)?;
         for at_rule in ["@import", "@plugin"] {
             for rest in text.split(at_rule).skip(1) {
                 if let Some((spec, _)) = quoted(rest.trim_start())
@@ -447,7 +442,7 @@ fn walk(
     Ok(files)
 }
 
-fn with_extensions(files: &[PathBuf], extensions: &[&str]) -> Vec<PathBuf> {
+fn with_extensions(files: &[PathBuf], extensions: &[&str]) -> impl Iterator<Item = PathBuf> {
     files
         .iter()
         .filter(|f| {
@@ -456,7 +451,6 @@ fn with_extensions(files: &[PathBuf], extensions: &[&str]) -> Vec<PathBuf> {
                 .is_some_and(|e| extensions.contains(&e))
         })
         .cloned()
-        .collect()
 }
 
 pub fn read_json(path: &Path) -> anyhow::Result<Value> {

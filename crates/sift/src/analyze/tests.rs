@@ -438,8 +438,8 @@ fn nested_package_owns_its_files() {
     assert_eq!(
         files,
         [
-            ("outer", vec![outer.join("index.ts")]),
-            ("inner", vec![outer.join("inner/index.ts")]),
+            ("outer", BTreeSet::from([outer.join("index.ts")])),
+            ("inner", BTreeSet::from([outer.join("inner/index.ts")])),
         ]
     );
 

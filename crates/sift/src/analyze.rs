@@ -7,6 +7,7 @@ use crate::resolve::resolve_file;
 use crate::specifier::is_bare;
 use crate::specifier::package_name;
 use crate::specifier::types_package;
+use crate::workspace::Package;
 use crate::workspace::Workspace;
 use crate::workspace::is_declaration;
 use std::collections::BTreeMap;
@@ -183,8 +184,8 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     let roots = workspace
         .packages
         .iter()
-        .flat_map(|p| &p.public_entries)
-        .filter_map(|p| ids.get(p).copied())
+        .flat_map(Package::public_entries)
+        .filter_map(|p| ids.get(&p).copied())
         .chain(run_entries.iter().copied());
     let reachable = reachable(&modules, roots);
 
