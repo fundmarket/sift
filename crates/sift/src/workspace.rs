@@ -86,7 +86,10 @@ impl Workspace {
         }
         for name in config.packages.keys() {
             if !packages.iter().any(|p| &p.name == name) {
-                bail!("sift.toml names package {name:?}, which is not in the workspace");
+                bail!(
+                    "{} names package {name:?}, which is not in the workspace",
+                    config.path.display()
+                );
             }
         }
         Ok(Self { root, packages })
@@ -161,7 +164,8 @@ impl Package {
                     .map(str::to_string)
                     .collect()
             });
-        let mut run_entries = run_entries(dir, &files, &package_config, resolve_path)?;
+        let mut run_entries =
+            run_entries(dir, &files, &package_config, &config.path, resolve_path)?;
         run_entries.extend(bin_targets(&manifest).into_iter().filter_map(resolve_path));
 
         let mut implicit_uses = tsconfigs.packages;
@@ -305,6 +309,7 @@ fn run_entries(
     dir: &Path,
     files: &[PathBuf],
     config: &PackageConfig,
+    config_path: &Path,
     resolve_path: impl Fn(&str) -> Option<PathBuf>,
 ) -> anyhow::Result<BTreeSet<PathBuf>> {
     let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
@@ -334,7 +339,11 @@ fn run_entries(
 
     for entry in &config.entries {
         let Some(path) = resolve_file(&normalize(&dir.join(entry)), &file_set) else {
-            bail!("sift.toml: entry {entry:?} not found in {}", dir.display());
+            bail!(
+                "{}: entry {entry:?} not found in {}",
+                config_path.display(),
+                dir.display()
+            );
         };
         entries.insert(path);
     }

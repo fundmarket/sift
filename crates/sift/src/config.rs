@@ -2,6 +2,7 @@ use anyhow::Context;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 
 /// `sift.toml` at the workspace root. Everything here covers what the
 /// manifests cannot tell: modules run directly, and packages loaded without an
@@ -9,6 +10,9 @@ use std::path::Path;
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// The file this was read from, for error messages.
+    #[serde(skip)]
+    pub path: PathBuf,
     #[serde(default, rename = "package")]
     pub packages: BTreeMap<String, PackageConfig>,
 }
@@ -35,7 +39,12 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            ..config
+        })
     }
 }
 
