@@ -3,6 +3,7 @@ mod resolver;
 use self::resolver::Resolver;
 use self::resolver::Target;
 use self::resolver::Targets;
+use crate::manifest::dependency_lines;
 use crate::parse::Binding;
 use crate::parse::ModuleFacts;
 use crate::parse::Request;
@@ -12,12 +13,12 @@ use crate::specifier::types_package;
 use crate::workspace::Package;
 use crate::workspace::Workspace;
 use crate::workspace::is_declaration;
+use anyhow::Context;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::path::Path;
 use std::path::PathBuf;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -206,7 +207,7 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
         }
     }
 
-    dependencies(workspace, &resolver, &modules, &reachable, &mut report);
+    dependencies(workspace, &resolver, &modules, &reachable, &mut report)?;
 
     report.unused_files.sort();
     report.unused_exports.sort();
@@ -301,7 +302,7 @@ fn dependencies(
     modules: &[Module],
     reachable: &HashSet<usize>,
     report: &mut Report,
-) {
+) -> anyhow::Result<()> {
     let mut used: Vec<BTreeSet<String>> = workspace
         .packages
         .iter()
@@ -342,14 +343,23 @@ fn dependencies(
     }
 
     for (package, used) in workspace.packages.iter().zip(&used) {
-        for dep in &package.declared {
-            if !used.contains(dep) && !package.ignore_dependencies.contains(dep) {
-                report.unused_dependencies.push(Located {
-                    path: package.manifest.clone(),
-                    line: manifest_line(&package.manifest, dep),
-                    name: dep.clone(),
-                });
-            }
+        let unused: Vec<&String> = package
+            .declared
+            .iter()
+            .filter(|dep| !used.contains(*dep) && !package.ignore_dependencies.contains(*dep))
+            .collect();
+        if unused.is_empty() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&package.manifest)
+            .with_context(|| format!("reading {}", package.manifest.display()))?;
+        let lines = dependency_lines(&text);
+        for dep in unused {
+            report.unused_dependencies.push(Located {
+                path: package.manifest.clone(),
+                line: lines.get(dep).copied().unwrap_or(1),
+                name: dep.clone(),
+            });
         }
     }
     for ((path, name), line) in unlisted {
@@ -360,17 +370,7 @@ fn dependencies(
                 .push(Located { path, line, name });
         }
     }
-}
-
-fn manifest_line(manifest: &Path, dep: &str) -> u32 {
-    let needle = format!("\"{dep}\":");
-    std::fs::read_to_string(manifest)
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .position(|l| l.trim_start().starts_with(&needle))
-        })
-        .map_or(1, |i| i as u32 + 1)
+    Ok(())
 }
 
 #[cfg(test)]

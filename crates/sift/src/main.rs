@@ -12,6 +12,7 @@ mod css;
 #[cfg(test)]
 mod fixture;
 mod installed;
+mod manifest;
 mod members;
 mod parse;
 mod quoted;

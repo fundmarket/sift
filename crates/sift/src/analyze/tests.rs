@@ -99,7 +99,7 @@ fn finds_unused_files_exports_and_dependencies() {
     );
     assert_eq!(
         names(&report.unused_dependencies),
-        ["package.json:@types/oracledb", "package.json:unused-dep"]
+        ["package.json:unused-dep", "package.json:@types/oracledb"]
     );
     assert_eq!(names(&report.unlisted_dependencies), ["main.ts:zod"]);
     assert_eq!(names(&report.unresolved_imports), ["main.ts:./missing.js"]);
@@ -1119,5 +1119,49 @@ fn index_stands_in_for_a_missing_main() {
             ],
         );
         assert_eq!(unused_files(&report), unused, "{fields}");
+    }
+}
+
+#[test]
+fn unused_dependencies_are_located_in_their_section() {
+    for (manifest, expected) in [
+        (
+            r#"{
+ "name": "app",
+ "nested": { "devDependencies": {
+  "vite": "1" } },
+ "peerDependencies": {
+  "eslint": "1"
+ },
+ "scripts": {
+  "vite": "echo hi"
+ },
+ "devDependencies": {
+  "eslint": "1",
+  "vite": "1"
+ },
+ "dependencies": {
+  "@x\/\u0061": "1", "æ": "1",
+  "vite": "1"
+ }
+}"#,
+            &[("eslint", 12), ("vite", 13), ("@x/a", 16), ("æ", 16)][..],
+        ),
+        (
+            r#"{"name":"app","dependencies":{"a":"1","b":"1"}}"#,
+            &[("a", 1), ("b", 1)],
+        ),
+        (
+            "{\"name\":\"app\",\r\n\"dependencies\":\r\n{\"a\"\r\n:\"1\"}}",
+            &[("a", 3)],
+        ),
+    ] {
+        let report = analyze_app(manifest, &[("src/main.ts", "")]);
+        let lines: Vec<_> = report
+            .unused_dependencies
+            .iter()
+            .map(|d| (d.name.as_str(), d.line))
+            .collect();
+        assert_eq!(lines, expected, "{manifest}");
     }
 }
