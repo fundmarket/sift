@@ -32,6 +32,8 @@ The root `package.json` must have a `workspaces` array (`packages/*` style globs
 
 Dependencies count as used when imported, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import`/`@plugin`.
 
+Imports matching `paths` in one of the package's `tsconfig*.json` files (including inherited `paths`) resolve to the aliased file. When no target exists, the import is taken for a package.
+
 ## Handling findings
 
 Before deleting something sift reports, check whether it's started some way sift can't see (a deploy config, a Dockerfile, a cron job). If it is, add it to `sift.toml` rather than deleting it:

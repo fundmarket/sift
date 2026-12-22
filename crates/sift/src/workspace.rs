@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::config::PackageConfig;
 use crate::tsconfig;
 use crate::tsconfig::Output;
+use crate::tsconfig::Paths;
 use anyhow::Context;
 use anyhow::bail;
 use serde_json::Value;
@@ -37,6 +38,8 @@ pub struct Package {
     pub files: Vec<PathBuf>,
     /// Where `tsc` writes the sources, from the tsconfig files.
     pub outputs: Vec<Output>,
+    /// Import aliases, from the tsconfig files.
+    pub paths: Vec<Paths>,
     /// Packages named outside of imports: tsconfig `types`/`extends`, CSS
     /// `@import`/`@plugin`, and commands in `scripts`.
     pub implicit_uses: BTreeSet<String>,
@@ -89,6 +92,12 @@ impl Workspace {
 
     pub fn package_of(&self, file: &Path) -> Option<usize> {
         self.packages.iter().position(|p| file.starts_with(&p.dir))
+    }
+
+    /// The module at an absolute path, which may lie in compiled output.
+    pub fn module_at(&self, path: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+        let package = &self.packages[self.package_of(path)?];
+        source_for_output(&package.dir, path.to_str()?, &package.outputs, files)
     }
 
     pub fn relative<'a>(&self, path: &'a Path) -> &'a Path {
@@ -145,6 +154,7 @@ impl Package {
             run_entries,
             files,
             outputs,
+            paths: tsconfigs.paths,
             implicit_uses,
             ignore_dependencies: package_config.ignore_dependencies.into_iter().collect(),
         })

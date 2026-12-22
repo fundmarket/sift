@@ -6,6 +6,7 @@ use anyhow::bail;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::parse_to_serde_value;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,6 +16,8 @@ use std::path::PathBuf;
 pub struct TsConfigs {
     /// Where `tsc` writes each source root, one per config that sets `outDir`.
     pub outputs: Vec<Output>,
+    /// Import aliases, one per config that sets `paths`.
+    pub paths: Vec<Paths>,
     /// Packages named by `compilerOptions.types` and `extends`.
     pub packages: BTreeSet<String>,
 }
@@ -35,10 +38,46 @@ impl Output {
     }
 }
 
+/// `compilerOptions.paths`: specifier patterns with at most one `*`, each with
+/// the targets to try in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    base: PathBuf,
+    patterns: BTreeMap<String, Vec<String>>,
+}
+
+impl Paths {
+    /// The files `specifier` may stand for. As in TypeScript, only the best
+    /// matching pattern counts: an exact one, or else the longest prefix.
+    pub fn candidates(&self, specifier: &str) -> Vec<PathBuf> {
+        let exact = self.patterns.get(specifier).map(|targets| (targets, ""));
+        let best = exact.or_else(|| {
+            self.patterns
+                .iter()
+                .filter_map(|(pattern, targets)| {
+                    let (prefix, suffix) = pattern.split_once('*')?;
+                    let matched = specifier.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                    Some((prefix.len(), targets, matched))
+                })
+                .max_by_key(|(prefix_len, ..)| *prefix_len)
+                .map(|(_, targets, matched)| (targets, matched))
+        });
+        let Some((targets, matched)) = best else {
+            return vec![];
+        };
+        targets
+            .iter()
+            .map(|target| normalize(&self.base.join(target.replacen('*', matched, 1))))
+            .collect()
+    }
+}
+
 #[derive(Debug, Default)]
 struct Resolved {
     out_dir: Option<PathBuf>,
     root_dir: Option<PathBuf>,
+    base_url: Option<PathBuf>,
+    paths: Option<Paths>,
 }
 
 pub fn load(dir: &Path) -> anyhow::Result<TsConfigs> {
@@ -58,6 +97,15 @@ pub fn load(dir: &Path) -> anyhow::Result<TsConfigs> {
     let mut result = TsConfigs::default();
     for config in configs {
         let resolved = resolve(&config, &mut result.packages, &mut Vec::new())?;
+        if let Some(mut paths) = resolved.paths {
+            // `baseUrl` applies to inherited `paths` too, whichever config sets it.
+            if let Some(base_url) = resolved.base_url {
+                paths.base = base_url;
+            }
+            if !result.paths.contains(&paths) {
+                result.paths.push(paths);
+            }
+        }
         if let Some(out_dir) = resolved.out_dir {
             // TypeScript 6+ defaults `rootDir` to the directory of the config
             // being compiled, not to the common root of the inputs.
@@ -105,6 +153,8 @@ fn resolve(
         let inherited = resolve(&parent_path, packages, stack)?;
         resolved.out_dir = inherited.out_dir.or(resolved.out_dir);
         resolved.root_dir = inherited.root_dir.or(resolved.root_dir);
+        resolved.base_url = inherited.base_url.or(resolved.base_url);
+        resolved.paths = inherited.paths.or(resolved.paths);
     }
 
     let option = |key: &str| {
@@ -115,6 +165,23 @@ fn resolve(
     };
     resolved.out_dir = option("outDir").or(resolved.out_dir);
     resolved.root_dir = option("rootDir").or(resolved.root_dir);
+    resolved.base_url = option("baseUrl").or(resolved.base_url);
+
+    let paths = config
+        .pointer("/compilerOptions/paths")
+        .and_then(Value::as_object)
+        .map(|patterns| Paths {
+            base: config_dir.to_path_buf(),
+            patterns: patterns
+                .iter()
+                .map(|(pattern, targets)| {
+                    let targets = targets.as_array().into_iter().flatten();
+                    let targets = targets.filter_map(Value::as_str).map(str::to_string);
+                    (pattern.clone(), targets.collect())
+                })
+                .collect(),
+        });
+    resolved.paths = paths.or(resolved.paths);
 
     let types = config
         .pointer("/compilerOptions/types")
@@ -248,5 +315,84 @@ mod tests {
         let error = format!("{:#}", load(dir.path()).unwrap_err());
 
         assert!(error.contains("tsconfig.json"), "{error}");
+    }
+
+    fn paths(base: &str, patterns: &[(&str, &[&str])]) -> Paths {
+        Paths {
+            base: PathBuf::from(base),
+            patterns: patterns
+                .iter()
+                .map(|(pattern, targets)| {
+                    let targets = targets.iter().map(|t| t.to_string()).collect();
+                    (pattern.to_string(), targets)
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn best_matching_pattern_wins() {
+        let paths = paths(
+            "/p",
+            &[
+                ("*", &["./any/*"]),
+                ("@/*", &["./src/*", "./generated/*"]),
+                ("@/ui/*", &["../ui/src/*"]),
+                ("@/ui/button", &["./src/button.ts"]),
+                ("ab*bc", &["./overlap/*"]),
+            ],
+        );
+        let candidates = |specifier| paths.candidates(specifier);
+
+        assert_eq!(
+            candidates("@/ui/button"),
+            [PathBuf::from("/p/src/button.ts")]
+        );
+        assert_eq!(candidates("@/ui/link"), [PathBuf::from("/ui/src/link")]);
+        assert_eq!(
+            candidates("@/util/a"),
+            [
+                PathBuf::from("/p/src/util/a"),
+                PathBuf::from("/p/generated/util/a")
+            ]
+        );
+        assert_eq!(candidates("abc"), [PathBuf::from("/p/any/abc")]);
+    }
+
+    #[test]
+    fn inherited_paths_are_relative_to_their_config_or_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let package = root.join("app");
+        std::fs::create_dir(&package).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+        write(
+            "tsconfig.base.json",
+            r#"{ "compilerOptions": { "paths": { "@/*": ["./shared/*"] } } }"#,
+        );
+        write(
+            "app/tsconfig.a.json",
+            r#"{ "extends": "../tsconfig.base.json" }"#,
+        );
+        write(
+            "app/tsconfig.b.json",
+            r#"{ "extends": "../tsconfig.base.json", "compilerOptions": { "baseUrl": "src" } }"#,
+        );
+        write(
+            "app/tsconfig.c.json",
+            r##"{ "extends": "../tsconfig.base.json", "compilerOptions": { "paths": { "#/*": ["./*"] } } }"##,
+        );
+
+        let configs = load(&package).unwrap();
+
+        let candidates: Vec<_> = configs.paths.iter().map(|p| p.candidates("@/x")).collect();
+        assert_eq!(
+            candidates,
+            [
+                vec![root.join("shared/x")],
+                vec![package.join("src/shared/x")],
+                vec![]
+            ]
+        );
     }
 }

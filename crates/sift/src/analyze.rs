@@ -254,6 +254,9 @@ fn resolve(
     from: &Path,
     specifier: &str,
 ) -> Target {
+    if let Some(target) = resolve_alias(workspace, files, ids, from, specifier) {
+        return target;
+    }
     let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
     if specifier.starts_with("node:") || BUILTINS.contains(&package_name(specifier)) {
         return Target::Builtin;
@@ -281,6 +284,47 @@ fn resolve(
         name: name.to_string(),
         module: module.map(|p| ids[&p]),
     }
+}
+
+/// Resolves a specifier through the `paths` of the importing package's tsconfig
+/// files. Which config covers a module is unknown, so each is tried in turn.
+fn resolve_alias(
+    workspace: &Workspace,
+    files: &BTreeSet<PathBuf>,
+    ids: &HashMap<PathBuf, usize>,
+    from: &Path,
+    specifier: &str,
+) -> Option<Target> {
+    if specifier.starts_with('.') {
+        return None;
+    }
+    // A leading `#` is part of an alias, not the start of a fragment.
+    let end = specifier
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| matches!(c, '?' | '#'))
+        .map_or(specifier.len(), |(i, _)| i);
+    let package = &workspace.packages[workspace.package_of(from)?];
+    let target = package
+        .paths
+        .iter()
+        .flat_map(|paths| paths.candidates(&specifier[..end]))
+        // An alias into `node_modules` only picks a dependency's types.
+        .filter(|path| !path.components().any(|c| c.as_os_str() == "node_modules"))
+        .find_map(|path| match workspace.module_at(&path, files) {
+            Some(module) => Some(Target::Module(ids[&module])),
+            None => path.is_file().then_some(Target::Asset),
+        })?;
+    let name = package_name(&specifier[..end]);
+    if package.declared.contains(name) {
+        // The alias only redirects type checking; at run time the import still
+        // loads the declared package.
+        return Some(Target::Package {
+            name: name.to_string(),
+            module: target.module(),
+        });
+    }
+    Some(target)
 }
 
 fn reachable(modules: &[Module], roots: impl Iterator<Item = usize>) -> HashSet<usize> {
@@ -538,5 +582,110 @@ mod tests {
         );
         assert_eq!(names(&report.unlisted_dependencies), ["main.ts:zod"]);
         assert_eq!(names(&report.unresolved_imports), ["main.ts:./missing.js"]);
+    }
+
+    #[test]
+    fn tsconfig_paths_resolve_to_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            &[
+                ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                (
+                    "tsconfig.base.json",
+                    r#"{ "compilerOptions": { "paths": {
+                        "@ui/*": ["./packages/ui/dist/*"],
+                        "react": ["./node_modules/react/index.d.ts"]
+                    } } }"#,
+                ),
+                ("node_modules/react/index.d.ts", "export {};\n"),
+                ("packages/ui/package.json", r#"{ "name": "ui" }"#),
+                (
+                    "packages/ui/tsconfig.json",
+                    r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src" } }"#,
+                ),
+                (
+                    "packages/ui/src/button.ts",
+                    "export const button = 1;\nexport const unused = 1;\n",
+                ),
+                (
+                    "packages/app/package.json",
+                    r#"{
+                        "name": "app",
+                        "scripts": { "start": "node src/main.ts" },
+                        "dependencies": { "react": "19" }
+                    }"#,
+                ),
+                (
+                    "packages/app/tsconfig.json",
+                    r##"{ "compilerOptions": { "paths": {
+                        "config": ["./src/settings.ts"],
+                        "util/*": ["./src/missing/*", "./src/util/*"],
+                        "#/*": ["./src/*"],
+                        "*": ["./src/vendor/*"]
+                    } } }"##,
+                ),
+                (
+                    "packages/app/tsconfig.test.json",
+                    r#"{ "extends": "../../tsconfig.base.json" }"#,
+                ),
+                (
+                    "packages/app/src/main.ts",
+                    "import \"config\";\nimport \"util/a\";\nimport \"#/b\";\nimport \"#/style.css?inline\";\nimport { button } from \"@ui/button\";\nimport \"react\";\nimport \"fs\";\nimport \"zod\";\nimport \"#/../src/c.js\";\nbutton;\n",
+                ),
+                ("packages/app/src/settings.ts", ""),
+                ("packages/app/src/util/a.ts", ""),
+                ("packages/app/src/b.ts", ""),
+                ("packages/app/src/c.ts", ""),
+                ("packages/app/src/style.css", ""),
+            ],
+        );
+
+        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let report = analyze(&workspace).unwrap();
+
+        assert_eq!(report.unused_files, Vec::<PathBuf>::new());
+        assert_eq!(names(&report.unused_exports), ["button.ts:unused"]);
+        assert_eq!(names(&report.unused_dependencies), Vec::<String>::new());
+        assert_eq!(names(&report.unlisted_dependencies), ["main.ts:zod"]);
+        assert_eq!(names(&report.unresolved_imports), Vec::<String>::new());
+    }
+
+    #[test]
+    fn alias_of_a_declared_package_uses_the_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            &[
+                ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                ("packages/lib/package.json", r#"{ "name": "@x/lib" }"#),
+                (
+                    "packages/lib/src/index.ts",
+                    "export const used = 1;\nexport const unused = 1;\n",
+                ),
+                (
+                    "packages/app/package.json",
+                    r#"{ "name": "app", "main": "src/main.ts", "dependencies": { "@x/lib": "*" } }"#,
+                ),
+                (
+                    "packages/app/tsconfig.json",
+                    r#"{ "compilerOptions": { "paths": { "@x/lib": ["../lib/src/index.ts"] } } }"#,
+                ),
+                (
+                    "packages/app/src/main.ts",
+                    "import { used } from \"@x/lib\";\nused;\n",
+                ),
+            ],
+        );
+
+        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let report = analyze(&workspace).unwrap();
+
+        assert_eq!(report.unused_files, Vec::<PathBuf>::new());
+        assert_eq!(names(&report.unused_exports), ["index.ts:unused"]);
+        assert_eq!(names(&report.unused_dependencies), Vec::<String>::new());
+        assert_eq!(names(&report.unlisted_dependencies), Vec::<String>::new());
     }
 }
