@@ -248,6 +248,107 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_workspace_imports() {
+        for (a, specifier) in [
+            (r#"{ "name": "a" }"#, "a"),
+            (r#"{ "name": "a" }"#, "a/nope"),
+            (r#"{ "name": "a" }"#, "a/nope.css"),
+            (r#"{ "name": "a", "main": "dist/gone.js" }"#, "a"),
+            (r#"{ "name": "a", "exports": "./src/x.ts" }"#, "a/src/x"),
+            (
+                r#"{ "name": "a", "exports": { "./x": "./src/x.ts" } }"#,
+                "a",
+            ),
+            (
+                r#"{ "name": "a", "exports": { "./*": "./src/*.ts" } }"#,
+                "a/nope",
+            ),
+            (
+                r#"{ "name": "a", "exports": { "./*": "./src/*.ts", "./x": null } }"#,
+                "a/x",
+            ),
+        ] {
+            let report = report(
+                a,
+                &format!("import \"{specifier}\";\n"),
+                &[("packages/a/src/x.ts", ""), ("packages/a/styles.css", "")],
+            );
+            assert_eq!(names(&report.unresolved_imports), [specifier], "{a}");
+            assert!(report.unused_dependencies.is_empty(), "{a}");
+            assert!(report.unlisted_dependencies.is_empty(), "{a}");
+        }
+    }
+
+    #[test]
+    fn unresolved_type_imports() {
+        let report = report(
+            r#"{ "name": "a", "main": "src/x.ts" }"#,
+            "export type A = import(\"a\").A;\ntype N = import(\"a/nope\").N;\n",
+            &[("packages/a/src/x.ts", "export type A = 1;\n")],
+        );
+        assert_eq!(names(&report.unresolved_imports), ["a/nope"]);
+        assert!(report.unused_dependencies.is_empty());
+    }
+
+    #[test]
+    fn imports_of_existing_files_are_resolved() {
+        for (a, specifier) in [
+            (r#"{ "name": "a" }"#, "a/styles.css"),
+            (r#"{ "name": "a" }"#, "a/styles.css?inline"),
+            (r#"{ "name": "a" }"#, "a/package.json"),
+            (r#"{ "name": "a" }"#, "a/dist/generated.js"),
+            (r#"{ "name": "a" }"#, "a/dist/generated"),
+            (r#"{ "name": "a", "main": "dist/generated" }"#, "a"),
+            (r#"{ "name": "a", "main": "styles.css" }"#, "a"),
+            (r#"{ "name": "a", "style": "styles.css" }"#, "a"),
+            (r#"{ "name": "a", "main": "data.json" }"#, "a"),
+            (r#"{ "name": "a", "types": "./types.d.ts" }"#, "a"),
+            (r#"{ "name": "a", "exports": "./dist/generated.js" }"#, "a"),
+            (
+                r#"{ "name": "a", "exports": { "./theme": "./styles.css" } }"#,
+                "a/theme",
+            ),
+            (
+                r#"{ "name": "a", "exports": { "./css/*": "./*.css" } }"#,
+                "a/css/styles",
+            ),
+            (
+                r#"{ "name": "a", "exports": { "./*": "./dist/*" } }"#,
+                "a/nested/source.css",
+            ),
+        ] {
+            let report = report(
+                a,
+                &format!("import \"{specifier}\";\n"),
+                &[
+                    ("packages/a/styles.css", ""),
+                    ("packages/a/data.json", "{}"),
+                    ("packages/a/types.d.ts", ""),
+                    ("packages/a/dist/generated.js", ""),
+                    ("packages/a/src/nested/source.css", ""),
+                ],
+            );
+            assert_eq!(report, Report::default(), "{a} {specifier}");
+        }
+    }
+
+    #[test]
+    fn package_importing_itself_by_name() {
+        let report = report(
+            r#"{ "name": "a", "exports": { ".": "./src/index.ts", "./x": "./src/x.ts" } }"#,
+            "import \"a\";\n",
+            &[
+                (
+                    "packages/a/src/index.ts",
+                    "import { x } from \"a/x\";\nx;\n",
+                ),
+                ("packages/a/src/x.ts", "export const x = 1;\n"),
+            ],
+        );
+        assert_eq!(report, Report::default());
+    }
+
+    #[test]
     fn excluded_subpath_is_not_linked() {
         let report = report(
             r#"{ "name": "a", "exports": { "./*": "./dist/*.js", "./src/internal/*": null } }"#,
@@ -255,6 +356,7 @@ mod tests {
             &[("packages/a/src/internal/secret.ts", "export const s = 1;\n")],
         );
         assert_eq!(names(&report.unused_exports), ["s"]);
+        assert_eq!(names(&report.unresolved_imports), ["a/src/internal/secret"]);
     }
 
     #[test]

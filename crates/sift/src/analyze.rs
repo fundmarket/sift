@@ -45,10 +45,12 @@ impl Report {
 #[derive(Debug, Clone)]
 enum Target {
     Module(usize),
-    /// A bare specifier; `module` is set when the package is in the workspace.
+    /// A bare specifier; `module` is set when it names a module in the workspace,
+    /// `unresolved` when it names a workspace package but no file in it.
     Package {
         name: String,
         module: Option<usize>,
+        unresolved: bool,
     },
     /// A `#name` import, whose conditions can name a module as well as packages.
     Conditional(Vec<Target>),
@@ -75,6 +77,7 @@ impl Target {
     fn is_unresolved(&self) -> bool {
         match self {
             Self::Conditional(targets) => targets.iter().all(Self::is_unresolved),
+            Self::Package { unresolved, .. } => *unresolved,
             Self::Unresolved => true,
             _ => false,
         }
@@ -292,16 +295,19 @@ fn resolve(
         return Target::External;
     }
     let name = package_name(specifier);
-    let module = workspace.package(name).and_then(|p| {
-        let subpath = match &specifier[name.len()..] {
-            "" => ".".to_string(),
-            rest => format!(".{rest}"),
-        };
-        p.entry_for(&subpath, files)
-    });
+    let (module, unresolved) = match workspace.package(name) {
+        Some(package) => {
+            let targets = package.targets(&format!(".{}", &specifier[name.len()..]));
+            let module = package.find_module(&targets, files);
+            let unresolved = module.is_none() && !package.has_file(&targets);
+            (module, unresolved)
+        }
+        None => (None, false),
+    };
     Target::Package {
         name: name.to_string(),
         module: module.map(|p| ids[&p]),
+        unresolved,
     }
 }
 
@@ -347,6 +353,7 @@ fn resolve_alias(
         return Some(Target::Package {
             name: name.to_string(),
             module: target.module(),
+            unresolved: false,
         });
     }
     Some(target)

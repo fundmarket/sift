@@ -18,6 +18,8 @@ pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx",
 /// Root-level files in a package that a tool loads by convention.
 const CONFIG_FILE_PREFIXES: &[&str] = &["vite.config.", "vitest.config.", "tailwind.config."];
 
+const MAIN_ALTERNATIVES: &[&str] = &["module", "types", "typings", "browser", "style"];
+
 #[derive(Debug)]
 pub struct Workspace {
     pub root: PathBuf,
@@ -35,6 +37,8 @@ pub struct Package {
     /// be imported but need not be.
     pub allowed: BTreeSet<String>,
     main: Option<String>,
+    /// Other fields a tool may find the package's root in.
+    main_alternatives: Vec<String>,
     exports: Option<Subpaths>,
     /// `#name` specifiers the package's own modules may import.
     pub imports: Subpaths,
@@ -135,6 +139,11 @@ impl Package {
             .get("main")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let main_alternatives = MAIN_ALTERNATIVES
+            .iter()
+            .filter_map(|field| manifest.get(*field).and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
         let exports = Subpaths::from_exports(manifest.get("exports"));
         let imports = Subpaths::from_imports(manifest.get("imports"));
         let scripts: Vec<String> = manifest
@@ -160,6 +169,7 @@ impl Package {
             declared,
             allowed,
             main,
+            main_alternatives,
             exports,
             imports,
             public_entries: BTreeSet::new(),
@@ -187,7 +197,7 @@ impl Package {
                     .flat_map(|name| exports.subpaths_naming(&name));
                 exports.keys().map(str::to_string).chain(matched)
             })
-            .filter_map(|subpath| self.entry_for(&subpath, files));
+            .filter_map(|subpath| self.find_module(&self.targets(&subpath), files));
         main.into_iter().chain(exported).collect()
     }
 
@@ -223,13 +233,8 @@ impl Package {
         names
     }
 
-    /// The module behind `import "<name>/<subpath>"`.
-    pub fn entry_for(&self, subpath: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-        self.find_module(&self.targets(subpath), files)
-    }
-
     /// The paths `import "<name>/<subpath>"` can stand for.
-    fn targets(&self, subpath: &str) -> Vec<String> {
+    pub fn targets(&self, subpath: &str) -> Vec<String> {
         match &self.exports {
             Some(exports) => {
                 let mut targets = exports.targets(subpath);
@@ -238,7 +243,13 @@ impl Package {
                 }
                 targets
             }
-            None if subpath == "." => self.main.iter().cloned().chain([".".to_string()]).collect(),
+            None if subpath == "." => self
+                .main
+                .iter()
+                .chain(&self.main_alternatives)
+                .cloned()
+                .chain([".".to_string()])
+                .collect(),
             None => vec![subpath.to_string()],
         }
     }
@@ -263,6 +274,10 @@ impl Package {
         targets
             .iter()
             .flat_map(|t| candidates(&self.dir, t, &self.outputs))
+            .flat_map(|path| {
+                let json = [path.with_added_extension("json"), path.join("index.json")];
+                file_candidates(&path).into_iter().chain(json)
+            })
             .any(|path| path.is_file())
     }
 }
@@ -298,6 +313,12 @@ fn candidates(dir: &Path, path: &str, outputs: &[Output]) -> Vec<PathBuf> {
 /// A file path as written in an import or an entry, with TypeScript's
 /// extension substitution (`./x.js` for `./x.ts`) and index lookup.
 pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    file_candidates(base)
+        .into_iter()
+        .find(|c| files.contains(c))
+}
+
+fn file_candidates(base: &Path) -> Vec<PathBuf> {
     let base_str = base.to_string_lossy();
     let mut candidates = Vec::new();
     for (js, ts) in [
@@ -326,7 +347,7 @@ pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
     for index in ["index.ts", "index.tsx", "index.js"] {
         candidates.push(base.join(index));
     }
-    candidates.into_iter().find(|c| files.contains(c))
+    candidates
 }
 
 /// The files `bin` names, either one or an object of command name → path.
