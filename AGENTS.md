@@ -27,6 +27,7 @@ The following is an overview of the contents of this workspace. Make sure to upd
   - `src/tsconfig.rs` — reads each package's `tsconfig*.json` (following `extends`) for `outDir`/`rootDir`, to map compiled paths back to sources, for `paths` import aliases, and for packages named by `types`/`extends`
   - `src/parse.rs` — parses one module with oxc into imports, exports, re-exports and requests (including `require`, type imports, reference directives and `new URL(…, import.meta.url)`)
   - `src/analyze.rs` — resolves imports, walks the module graph from the entries and builds the `Report` (unused files, exports and dependencies; unlisted dependencies; unresolved imports)
+  - `src/analyze/tests.rs` — tests of the whole analysis: a workspace on disk to its `Report`
   - `src/fixture.rs` — test-only: writes a set of files for a test
 
 Run `mise fix` after a round of changes.
