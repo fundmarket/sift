@@ -10,7 +10,6 @@ use crate::parse::Request;
 use crate::parse::parse_file;
 use crate::specifier::package_name;
 use crate::specifier::types_package;
-use crate::workspace::Package;
 use crate::workspace::Workspace;
 use crate::workspace::is_declaration;
 use anyhow::Context;
@@ -19,6 +18,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::path::PathBuf;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -45,6 +45,20 @@ impl Report {
             && self.unlisted_dependencies.is_empty()
             && self.unresolved_imports.is_empty()
     }
+
+    /// Orders the findings, and leaves one for each unused name of a module and
+    /// each unresolved specifier on a line.
+    fn sort(&mut self) {
+        self.unused_files.sort();
+        self.unused_exports.sort();
+        let mut seen = HashSet::new();
+        self.unused_exports
+            .retain(|e| seen.insert((e.path.clone(), e.name.clone())));
+        self.unused_dependencies.sort();
+        self.unlisted_dependencies.sort();
+        self.unresolved_imports.sort();
+        self.unresolved_imports.dedup();
+    }
 }
 
 struct Module {
@@ -58,6 +72,40 @@ struct Module {
 }
 
 impl Module {
+    fn load(resolver: &Resolver<'_>, path: &Path) -> anyhow::Result<Self> {
+        let facts = parse_file(path)?;
+        let targets = facts
+            .requests
+            .iter()
+            .map(|r| r.specifier.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|s| (s.to_string(), resolver.resolve(path, s)))
+            .collect();
+        let type_targets = facts
+            .type_requests
+            .iter()
+            .map(|r| match package_name(&r.specifier) {
+                // `types="node"` names `@types/node`, not the npm package `node`.
+                "node" => Target::Builtin.into(),
+                _ => resolver.resolve(path, &r.specifier),
+            })
+            .collect();
+        let url_targets = facts
+            .urls
+            .iter()
+            .flat_map(|url| resolver.resolve_url(path, url))
+            .collect();
+        Ok(Self {
+            path: path.to_path_buf(),
+            package: resolver.package_of(path).expect("files come from packages"),
+            facts,
+            targets,
+            type_targets,
+            url_targets,
+        })
+    }
+
     /// The modules `specifier`, one of `facts.requests`, can load.
     fn modules(&self, specifier: &str) -> impl Iterator<Item = usize> {
         self.targets
@@ -95,130 +143,33 @@ impl Module {
 
 pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     let resolver = Resolver::new(workspace);
+    let modules = resolver
+        .files()
+        .map(|path| Module::load(&resolver, path))
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let mut modules = Vec::new();
-    for path in resolver.files() {
-        let facts = parse_file(path)?;
-        let package = resolver.package_of(path).expect("files come from packages");
-        modules.push(Module {
-            path: path.to_path_buf(),
-            package,
-            facts,
-            targets: HashMap::new(),
-            type_targets: Vec::new(),
-            url_targets: Vec::new(),
-        });
-    }
-    for module in &mut modules {
-        let specifiers: BTreeSet<&str> = module
-            .facts
-            .requests
-            .iter()
-            .map(|r| r.specifier.as_str())
-            .collect();
-        module.targets = specifiers
-            .into_iter()
-            .map(|s| (s.to_string(), resolver.resolve(&module.path, s)))
-            .collect();
-        module.type_targets = module
-            .facts
-            .type_requests
-            .iter()
-            .map(|r| match package_name(&r.specifier) {
-                // `types="node"` names `@types/node`, not the npm package `node`.
-                "node" => Target::Builtin.into(),
-                _ => resolver.resolve(&module.path, &r.specifier),
-            })
-            .collect();
-        module.url_targets = module
-            .facts
-            .urls
-            .iter()
-            .flat_map(|url| resolver.resolve_url(&module.path, url))
-            .collect();
-    }
-
-    let run_entries: HashSet<usize> = workspace
-        .packages
+    let packages = &workspace.packages;
+    let run_entries: BTreeSet<usize> = packages
         .iter()
-        .flat_map(|p| &p.run_entries)
-        .filter_map(|p| resolver.id(p))
+        .flat_map(|p| resolver.ids(&p.run_entries))
         .collect();
-    let roots = workspace
-        .packages
+    let public_entries: BTreeSet<usize> = packages
         .iter()
-        .flat_map(Package::public_entries)
-        .filter_map(|p| resolver.id(&p))
-        .chain(run_entries.iter().copied());
-    let reachable = reachable(&modules, roots);
-
-    let mut marker = Marker {
-        modules: &modules,
-        used: HashSet::new(),
-        all: HashSet::new(),
-    };
-    for &m in &reachable {
-        let module = &modules[m];
-        for u in &module.facts.uses {
-            for target in module.modules(&u.specifier) {
-                marker.mark_binding(target, &u.binding);
-            }
-        }
-        for target in module.referenced() {
-            marker.mark_all(target);
-        }
-    }
+        .flat_map(|p| resolver.ids(p.public_entries()))
+        .collect();
+    let reachable = reachable(&modules, public_entries.union(&run_entries).copied());
+    let marker = Marker::mark_uses(&modules, &reachable);
 
     let mut report = Report::default();
-    for (m, module) in modules.iter().enumerate() {
-        if !reachable.contains(&m) {
-            let package = &workspace.packages[module.package];
-            if !is_declaration(&module.path) && !package.is_hidden(&module.path) {
-                report.unused_files.push(module.path.clone());
-            }
-            continue;
-        }
-        for (r, targets) in module.requests().chain(module.type_requests()) {
-            if targets.is_unresolved() {
-                report.unresolved_imports.push(Located {
-                    path: module.path.clone(),
-                    line: r.line,
-                    name: r.specifier.clone(),
-                });
-            }
-        }
-        if run_entries.contains(&m) || marker.all.contains(&m) {
-            continue;
-        }
-        let unused_exports = module
-            .facts
-            .exports
-            .iter()
-            .filter(|e| !e.used_in_file)
-            .map(|e| (e.line, &e.name))
-            .chain(module.facts.reexports.iter().map(|r| (r.line, &r.name)))
-            .filter(|(_, name)| !marker.used.contains(&(m, (*name).clone())));
-        for (line, name) in unused_exports {
-            report.unused_exports.push(Located {
-                path: module.path.clone(),
-                line,
-                name: name.clone(),
-            });
+    report_files(workspace, &modules, &reachable, &mut report);
+    for &m in &reachable {
+        report_unresolved_imports(&modules[m], &mut report);
+        if !run_entries.contains(&m) {
+            report_exports(m, &marker, &mut report);
         }
     }
-
-    dependencies(workspace, &resolver, &modules, &reachable, &mut report)?;
-
-    report.unused_files.sort();
-    report.unused_exports.sort();
-    let mut seen = HashSet::new();
-    report
-        .unused_exports
-        .retain(|e| seen.insert((e.path.clone(), e.name.clone())));
-    report.unused_dependencies.sort();
-    report.unlisted_dependencies.sort();
-    report.unresolved_imports.sort();
-    report.unresolved_imports.dedup();
+    report_dependencies(workspace, &resolver, &modules, &reachable, &mut report)?;
+    report.sort();
     Ok(report)
 }
 
@@ -244,7 +195,28 @@ struct Marker<'a> {
     all: HashSet<usize>,
 }
 
-impl Marker<'_> {
+impl<'a> Marker<'a> {
+    /// Marks every use in the reachable modules.
+    fn mark_uses(modules: &'a [Module], reachable: &HashSet<usize>) -> Self {
+        let mut marker = Self {
+            modules,
+            used: HashSet::new(),
+            all: HashSet::new(),
+        };
+        for &m in reachable {
+            let module = &modules[m];
+            for u in &module.facts.uses {
+                for target in module.modules(&u.specifier) {
+                    marker.mark_binding(target, &u.binding);
+                }
+            }
+            for target in module.referenced() {
+                marker.mark_all(target);
+            }
+        }
+        marker
+    }
+
     fn mark_binding(&mut self, m: usize, binding: &Binding) {
         match binding {
             Binding::Named(name) => self.mark(m, name),
@@ -296,7 +268,58 @@ impl Marker<'_> {
     }
 }
 
-fn dependencies(
+fn report_files(
+    workspace: &Workspace,
+    modules: &[Module],
+    reachable: &HashSet<usize>,
+    report: &mut Report,
+) {
+    for (m, module) in modules.iter().enumerate() {
+        let package = &workspace.packages[module.package];
+        if !reachable.contains(&m)
+            && !is_declaration(&module.path)
+            && !package.is_hidden(&module.path)
+        {
+            report.unused_files.push(module.path.clone());
+        }
+    }
+}
+
+fn report_unresolved_imports(module: &Module, report: &mut Report) {
+    for (r, targets) in module.requests().chain(module.type_requests()) {
+        if targets.is_unresolved() {
+            report.unresolved_imports.push(Located {
+                path: module.path.clone(),
+                line: r.line,
+                name: r.specifier.clone(),
+            });
+        }
+    }
+}
+
+fn report_exports(m: usize, marker: &Marker<'_>, report: &mut Report) {
+    if marker.all.contains(&m) {
+        return;
+    }
+    let module = &marker.modules[m];
+    let unused = module
+        .facts
+        .exports
+        .iter()
+        .filter(|e| !e.used_in_file)
+        .map(|e| (e.line, &e.name))
+        .chain(module.facts.reexports.iter().map(|r| (r.line, &r.name)))
+        .filter(|(_, name)| !marker.used.contains(&(m, (*name).clone())));
+    for (line, name) in unused {
+        report.unused_exports.push(Located {
+            path: module.path.clone(),
+            line,
+            name: name.clone(),
+        });
+    }
+}
+
+fn report_dependencies(
     workspace: &Workspace,
     resolver: &Resolver<'_>,
     modules: &[Module],

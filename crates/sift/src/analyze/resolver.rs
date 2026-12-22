@@ -121,8 +121,13 @@ impl<'a> Resolver<'a> {
         self.files.iter().map(PathBuf::as_path)
     }
 
-    pub fn id(&self, file: &Path) -> Option<usize> {
-        self.ids.get(file).copied()
+    pub fn ids(
+        &self,
+        files: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> impl Iterator<Item = usize> {
+        files
+            .into_iter()
+            .filter_map(|f| self.ids.get(f.as_ref()).copied())
     }
 
     /// The innermost package holding `file`.
@@ -135,7 +140,7 @@ impl<'a> Resolver<'a> {
     fn module_at(&self, path: &Path) -> Option<usize> {
         let package = &self.workspace.packages[self.package_of(path)?];
         let file = source_for_output(&package.dir, path.to_str()?, &package.outputs, &self.files)?;
-        self.id(&file)
+        self.ids.get(&file).copied()
     }
 
     /// Where the modules `paths` name in `package` are, or whether there is any
