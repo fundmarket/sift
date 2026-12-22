@@ -317,7 +317,7 @@ fn run_entries(
 
     let html = dir.join("index.html");
     if html.is_file() {
-        let text = std::fs::read_to_string(&html)?;
+        let text = read_text(&html)?;
         for src in attribute_values(&text, "src=") {
             if let Some(path) = resolve_path(src.trim_start_matches('/')) {
                 entries.insert(path);
@@ -395,7 +395,7 @@ fn binaries(root: &Path, dir: &Path, dep: &str) -> Vec<String> {
 
 fn css_uses(css: &[PathBuf], uses: &mut BTreeSet<String>) -> anyhow::Result<()> {
     for file in css {
-        let text = std::fs::read_to_string(file)?;
+        let text = read_text(file)?;
         for at_rule in ["@import", "@plugin"] {
             for rest in text.split(at_rule).skip(1) {
                 let rest = rest.trim_start();
@@ -467,9 +467,12 @@ fn with_extensions(files: &[PathBuf], extensions: &[&str]) -> Vec<PathBuf> {
 }
 
 pub fn read_json(path: &Path) -> anyhow::Result<Value> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text = read_text(path)?;
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn read_text(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
 #[cfg(test)]
@@ -508,6 +511,25 @@ mod tests {
             let package = &workspace.packages[0];
             let expected: BTreeSet<_> = expected.iter().map(|p| package.dir.join(p)).collect();
             assert_eq!(package.run_entries, expected, "{bin}");
+        }
+    }
+
+    #[test]
+    fn unreadable_files_are_named() {
+        for file in ["style.css", "index.html"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_files(
+                dir.path(),
+                &[
+                    ("package.json", r#"{ "workspaces": ["a"] }"#),
+                    ("a/package.json", r#"{ "name": "a" }"#),
+                ],
+            );
+            std::fs::write(dir.path().join("a").join(file), b"\xff").unwrap();
+
+            let error = Workspace::load(dir.path(), &Config::default()).unwrap_err();
+
+            assert!(format!("{error:#}").contains(file), "{error:#}");
         }
     }
 

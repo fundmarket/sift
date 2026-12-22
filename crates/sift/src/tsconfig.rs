@@ -67,8 +67,9 @@ struct Resolved {
 
 pub fn load(dir: &Path) -> anyhow::Result<TsConfigs> {
     let mut configs = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
+    let listing = || format!("listing {}", dir.display());
+    for entry in std::fs::read_dir(dir).with_context(listing)? {
+        let path = entry.with_context(listing)?.path();
         let is_tsconfig = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -311,6 +312,15 @@ mod tests {
         let error = format!("{:#}", load(dir.path()).unwrap_err());
 
         assert!(error.contains("tsconfig.json"), "{error}");
+    }
+
+    #[test]
+    fn unreadable_directory_is_an_error_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let error = format!("{:#}", load(&dir.path().join("gone")).unwrap_err());
+
+        assert!(error.contains("gone"), "{error}");
     }
 
     fn paths(base: &str, patterns: &[(&str, &[&str])]) -> Paths {
