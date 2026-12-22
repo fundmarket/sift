@@ -833,3 +833,23 @@ fn condition_that_does_not_resolve_falls_through() {
         assert_eq!(report, Report::default(), "{target}");
     }
 }
+
+#[test]
+fn shared_config_places_output_in_each_package() {
+    let report = report(
+        r#"{ "name": "a", "main": "out/m.js" }"#,
+        "import { x } from \"a\";\nx;\n",
+        &[
+            (
+                "tsconfig.base.json",
+                r#"{ "compilerOptions": { "outDir": "${configDir}/out", "rootDir": "${configDir}/lib" } }"#,
+            ),
+            (
+                "packages/a/tsconfig.json",
+                r#"{ "extends": "../../tsconfig.base.json" }"#,
+            ),
+            ("packages/a/lib/m.ts", "export const x = 1;\n"),
+        ],
+    );
+    assert_eq!(report, Report::default());
+}

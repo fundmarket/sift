@@ -12,6 +12,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+/// Stands for the directory of the config being compiled, also in configs it
+/// extends. TypeScript expands it only at the start of a path.
+const CONFIG_DIR: &str = "${configDir}";
+
 /// What a package's `tsconfig*.json` files say, with `extends` applied.
 #[derive(Debug, Default)]
 pub struct TsConfigs {
@@ -82,7 +86,7 @@ pub fn load(dir: &Path) -> anyhow::Result<TsConfigs> {
 
     let mut result = TsConfigs::default();
     for config in configs {
-        let resolved = resolve(&config, &mut result.packages, &mut Vec::new())?;
+        let resolved = resolve(&config, dir, &mut result.packages, &mut Vec::new())?;
         if let Some(mut paths) = resolved.paths {
             // `baseUrl` applies to inherited `paths` too, whichever config sets it.
             if let Some(base_url) = resolved.base_url {
@@ -105,8 +109,11 @@ pub fn load(dir: &Path) -> anyhow::Result<TsConfigs> {
     Ok(result)
 }
 
+/// Reads the config at `path`, which the one being compiled in `compiled_dir`
+/// is or extends.
 fn resolve(
     path: &Path,
+    compiled_dir: &Path,
     packages: &mut BTreeSet<String>,
     stack: &mut Vec<PathBuf>,
 ) -> anyhow::Result<Resolved> {
@@ -136,7 +143,7 @@ fn resolve(
             with_json.push(".json");
             PathBuf::from(with_json)
         };
-        let inherited = resolve(&parent_path, packages, stack)?;
+        let inherited = resolve(&parent_path, compiled_dir, packages, stack)?;
         resolved.out_dir = inherited.out_dir.or(resolved.out_dir);
         resolved.root_dir = inherited.root_dir.or(resolved.root_dir);
         resolved.base_url = inherited.base_url.or(resolved.base_url);
@@ -147,7 +154,7 @@ fn resolve(
         config
             .pointer(&format!("/compilerOptions/{key}"))
             .and_then(Value::as_str)
-            .map(|p| normalize(&config_dir.join(p)))
+            .map(|p| normalize(&config_dir.join(expand(p, compiled_dir))))
     };
     resolved.out_dir = option("outDir").or(resolved.out_dir);
     resolved.root_dir = option("rootDir").or(resolved.root_dir);
@@ -162,7 +169,9 @@ fn resolve(
                 .iter()
                 .map(|(pattern, targets)| {
                     let targets = targets.as_array().into_iter().flatten();
-                    let targets = targets.filter_map(Value::as_str).map(str::to_string);
+                    let targets = targets
+                        .filter_map(Value::as_str)
+                        .map(|t| expand(t, compiled_dir));
                     (pattern.clone(), targets.collect())
                 })
                 .collect(),
@@ -182,6 +191,17 @@ fn resolve(
 
     stack.pop();
     Ok(resolved)
+}
+
+/// An expanded path is absolute, so joining it to any base leaves it as is.
+fn expand(path: &str, compiled_dir: &Path) -> String {
+    match path.strip_prefix(CONFIG_DIR) {
+        Some(rest) => compiled_dir
+            .join(rest.trim_start_matches('/'))
+            .to_string_lossy()
+            .into_owned(),
+        None => path.to_string(),
+    }
 }
 
 /// Unlike `package.json`, a tsconfig may hold comments and trailing commas, or
@@ -264,6 +284,64 @@ mod tests {
                 out_dir: root.join("out"),
                 root_dir: root.to_path_buf()
             }]
+        );
+    }
+
+    #[test]
+    fn config_dir_is_that_of_the_compiled_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let package = root.join("app");
+        write_files(
+            root,
+            &[
+                (
+                    "tsconfig.base.json",
+                    r#"{ "compilerOptions": {
+                        "outDir": "${configDir}/dist",
+                        "rootDir": "${configDir}/src",
+                        "paths": { "@/*": ["${configDir}/src/*", "./shared/*", "./${configDir}/*"] }
+                    } }"#,
+                ),
+                (
+                    "shared/tsconfig.json",
+                    r#"{ "extends": "../tsconfig.base.json" }"#,
+                ),
+                (
+                    "app/tsconfig.a.json",
+                    r#"{ "extends": "../shared/tsconfig.json" }"#,
+                ),
+                (
+                    "app/tsconfig.b.json",
+                    r#"{ "extends": "../tsconfig.base.json", "compilerOptions": { "baseUrl": "${configDir}/lib" } }"#,
+                ),
+            ],
+        );
+
+        let configs = load(&package).unwrap();
+
+        assert_eq!(
+            configs.outputs,
+            [Output {
+                out_dir: package.join("dist"),
+                root_dir: package.join("src")
+            }]
+        );
+        let candidates: Vec<_> = configs.paths.iter().map(|p| p.candidates("@/x")).collect();
+        assert_eq!(
+            candidates,
+            [
+                [
+                    package.join("src/x"),
+                    root.join("shared/x"),
+                    root.join("${configDir}/x")
+                ],
+                [
+                    package.join("src/x"),
+                    package.join("lib/shared/x"),
+                    package.join("lib/${configDir}/x")
+                ],
+            ]
         );
     }
 
