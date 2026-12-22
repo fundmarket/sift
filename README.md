@@ -12,11 +12,11 @@ cargo install --git https://github.com/fundmarket/sift
 
 This installs the `sift` binary into `~/.cargo/bin`. To upgrade, run the same command again with `--force`.
 
-After the first release, prebuilt binaries for Linux (x86_64, musl), macOS (aarch64) and Windows (x86_64) will be attached to each [GitHub release](https://github.com/fundmarket/sift/releases). With mise, pin a version in `mise.toml`:
+Prebuilt binaries for Linux (x86_64, musl), macOS (aarch64) and Windows (x86_64) are attached to each [GitHub release](https://github.com/fundmarket/sift/releases). With mise, pin a version in `mise.toml`:
 
 ```toml
 [tools]
-"github:fundmarket/sift" = "1"
+"github:fundmarket/sift" = "3"
 ```
 
 ## Releasing
