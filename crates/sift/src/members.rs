@@ -133,14 +133,14 @@ fn add(set: &mut GlobSetBuilder, pattern: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::write_files;
 
     /// The directories `patterns` select among `dirs`, which each get a manifest.
     fn select(dirs: &[&str], patterns: &[&str]) -> Vec<String> {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         for dir in dirs {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-            std::fs::write(root.join(dir).join("package.json"), "{}").unwrap();
+            write_files(&root.join(dir), &[("package.json", "{}")]);
         }
         package_dirs(&root, patterns)
             .unwrap()
@@ -242,8 +242,7 @@ mod tests {
     fn a_symlink_to_a_package_is_that_package() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join("packages/a")).unwrap();
-        std::fs::write(root.join("packages/a/package.json"), "{}").unwrap();
+        write_files(&root, &[("packages/a/package.json", "{}")]);
         std::os::unix::fs::symlink(root.join("packages/a"), root.join("packages/z")).unwrap();
 
         let dirs = package_dirs(&root, &["packages/*"]).unwrap();

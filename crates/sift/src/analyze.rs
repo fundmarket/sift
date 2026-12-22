@@ -598,14 +598,7 @@ fn manifest_line(manifest: &Path, dep: &str) -> u32 {
 mod tests {
     use super::*;
     use crate::config::Config;
-
-    fn write(root: &Path, files: &[(&str, &str)]) {
-        for (path, text) in files {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-    }
+    use crate::fixture::write_files;
 
     fn names(items: &[Located]) -> Vec<String> {
         items
@@ -624,7 +617,7 @@ mod tests {
     fn finds_unused_files_exports_and_dependencies() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
@@ -707,7 +700,7 @@ mod tests {
     fn tsconfig_paths_resolve_to_modules() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
@@ -775,7 +768,7 @@ mod tests {
     fn alias_of_a_declared_package_uses_the_package() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
@@ -811,14 +804,14 @@ mod tests {
     fn analyze_app(manifest: &str, files: &[(&str, &str)]) -> Report {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["app"] }"#),
                 ("app/package.json", manifest),
             ],
         );
-        write(&root.join("app"), files);
+        write_files(&root.join("app"), files);
         let config = toml::from_str("[package.app]\nentries = [\"src/main.ts\"]\n").unwrap();
         let workspace = Workspace::load(root, &config).unwrap();
         analyze(&workspace).unwrap()
@@ -923,7 +916,7 @@ export type T = import("typedep").T;
     fn peer_and_optional_dependencies_are_listed_but_never_unused() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["lib"] }"#),
@@ -957,7 +950,7 @@ export type T = import("typedep").T;
     fn only_node_prefixed_specifiers_are_builtins() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["browser", "server"] }"#),
@@ -1004,7 +997,7 @@ export type T = import("typedep").T;
     fn nested_package_owns_its_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["packages/**"] }"#),
@@ -1065,7 +1058,7 @@ export type T = import("typedep").T;
     fn scripts_name_dependencies_but_not_entry_points() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
+        write_files(
             root,
             &[
                 ("package.json", r#"{ "workspaces": ["app"] }"#),

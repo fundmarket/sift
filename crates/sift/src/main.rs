@@ -8,6 +8,8 @@
 
 mod analyze;
 mod config;
+#[cfg(test)]
+mod fixture;
 mod members;
 mod parse;
 mod subpaths;

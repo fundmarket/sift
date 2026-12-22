@@ -210,23 +210,28 @@ fn read_jsonc(path: &Path) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::write_files;
 
     #[test]
     fn extends_chain_and_default_root_dir() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
-        write(
-            "base.json",
-            r#"{ "extends": "@tsconfig/node24/tsconfig.json", "compilerOptions": { "types": ["node"] } }"#,
-        );
-        write(
-            "tsconfig.json",
-            r#"{ "extends": "./base", "compilerOptions": { "outDir": "out" } }"#,
-        );
-        write(
-            "tsconfig_build.json",
-            r#"{ "extends": ["./tsconfig.json"], "compilerOptions": { "rootDir": "lib" } }"#,
+        write_files(
+            root,
+            &[
+                (
+                    "base.json",
+                    r#"{ "extends": "@tsconfig/node24/tsconfig.json", "compilerOptions": { "types": ["node"] } }"#,
+                ),
+                (
+                    "tsconfig.json",
+                    r#"{ "extends": "./base", "compilerOptions": { "outDir": "out" } }"#,
+                ),
+                (
+                    "tsconfig_build.json",
+                    r#"{ "extends": ["./tsconfig.json"], "compilerOptions": { "rootDir": "lib" } }"#,
+                ),
+            ],
         );
 
         let configs = load(root).unwrap();
@@ -254,12 +259,16 @@ mod tests {
     fn extends_a_dotted_name_without_its_extension() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
-        write(
-            "tsconfig.base.json",
-            r#"{ "compilerOptions": { "outDir": "out" } }"#,
+        write_files(
+            root,
+            &[
+                (
+                    "tsconfig.base.json",
+                    r#"{ "compilerOptions": { "outDir": "out" } }"#,
+                ),
+                ("tsconfig.json", r#"{ "extends": "./tsconfig.base" }"#),
+            ],
         );
-        write("tsconfig.json", r#"{ "extends": "./tsconfig.base" }"#);
 
         let configs = load(root).unwrap();
 
@@ -276,9 +285,11 @@ mod tests {
     fn comments_and_trailing_commas() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::write(
-            root.join("tsconfig.json"),
-            r#"{
+        write_files(
+            root,
+            &[(
+                "tsconfig.json",
+                r#"{
                 // line comment
                 "compilerOptions": {
                     /* block comment */
@@ -286,8 +297,8 @@ mod tests {
                     "types": ["node",],
                 },
             }"#,
-        )
-        .unwrap();
+            )],
+        );
 
         let configs = load(root).unwrap();
 
@@ -299,7 +310,7 @@ mod tests {
     fn config_without_a_value() {
         for text in ["", "\n", "// nothing here\n"] {
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("tsconfig.json"), text).unwrap();
+            write_files(dir.path(), &[("tsconfig.json", text)]);
 
             let configs = load(dir.path()).unwrap();
 
@@ -310,7 +321,7 @@ mod tests {
     #[test]
     fn malformed_config_is_an_error_naming_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("tsconfig.json"), r#"{ "compilerOptions": "#).unwrap();
+        write_files(dir.path(), &[("tsconfig.json", r#"{ "compilerOptions": "#)]);
 
         let error = format!("{:#}", load(dir.path()).unwrap_err());
 
@@ -364,23 +375,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let package = root.join("app");
-        std::fs::create_dir(&package).unwrap();
-        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
-        write(
-            "tsconfig.base.json",
-            r#"{ "compilerOptions": { "paths": { "@/*": ["./shared/*"] } } }"#,
-        );
-        write(
-            "app/tsconfig.a.json",
-            r#"{ "extends": "../tsconfig.base.json" }"#,
-        );
-        write(
-            "app/tsconfig.b.json",
-            r#"{ "extends": "../tsconfig.base.json", "compilerOptions": { "baseUrl": "src" } }"#,
-        );
-        write(
-            "app/tsconfig.c.json",
-            r##"{ "extends": "../tsconfig.base.json", "compilerOptions": { "paths": { "#/*": ["./*"] } } }"##,
+        write_files(
+            root,
+            &[
+                (
+                    "tsconfig.base.json",
+                    r#"{ "compilerOptions": { "paths": { "@/*": ["./shared/*"] } } }"#,
+                ),
+                (
+                    "app/tsconfig.a.json",
+                    r#"{ "extends": "../tsconfig.base.json" }"#,
+                ),
+                (
+                    "app/tsconfig.b.json",
+                    r#"{ "extends": "../tsconfig.base.json", "compilerOptions": { "baseUrl": "src" } }"#,
+                ),
+                (
+                    "app/tsconfig.c.json",
+                    r##"{ "extends": "../tsconfig.base.json", "compilerOptions": { "paths": { "#/*": ["./*"] } } }"##,
+                ),
+            ],
         );
 
         let configs = load(&package).unwrap();

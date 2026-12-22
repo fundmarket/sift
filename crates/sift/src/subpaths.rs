@@ -119,6 +119,7 @@ mod tests {
     use crate::analyze::Report;
     use crate::analyze::analyze;
     use crate::config::Config;
+    use crate::fixture::write_files;
     use crate::workspace::Workspace;
     use serde_json::json;
 
@@ -138,11 +139,8 @@ mod tests {
             ),
             ("packages/b/src/main.ts", main),
         ];
-        for (path, text) in fixed.iter().chain(files) {
-            let path = dir.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
+        write_files(dir.path(), &fixed);
+        write_files(dir.path(), files);
         let workspace = Workspace::load(dir.path(), &Config::default()).unwrap();
         analyze(&workspace).unwrap()
     }

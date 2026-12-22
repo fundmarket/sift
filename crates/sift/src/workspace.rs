@@ -565,6 +565,7 @@ pub fn types_package(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::write_files;
 
     #[test]
     fn package_names() {
@@ -586,21 +587,20 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let manifest = format!(r#"{{ "name": "a", "bin": {bin} }}"#);
-            for (path, text) in [
-                ("package.json", r#"{ "workspaces": ["a"] }"#),
-                ("a/package.json", &manifest),
-                (
-                    "a/tsconfig.json",
-                    r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src" } }"#,
-                ),
-                ("a/src/cli.ts", ""),
-                ("a/src/other.ts", ""),
-                ("a/bin/b.mjs", ""),
-            ] {
-                let path = dir.path().join(path);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, text).unwrap();
-            }
+            write_files(
+                dir.path(),
+                &[
+                    ("package.json", r#"{ "workspaces": ["a"] }"#),
+                    ("a/package.json", &manifest),
+                    (
+                        "a/tsconfig.json",
+                        r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src" } }"#,
+                    ),
+                    ("a/src/cli.ts", ""),
+                    ("a/src/other.ts", ""),
+                    ("a/bin/b.mjs", ""),
+                ],
+            );
 
             let workspace = Workspace::load(dir.path(), &Config::default()).unwrap();
 
