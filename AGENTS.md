@@ -28,6 +28,7 @@ The following is an overview of the contents of this workspace. Make sure to upd
   - `src/specifier.rs` — import specifiers: whether one is bare, the package it names, and that package's `@types`
   - `src/resolve.rs` — turns paths into files: extension substitution, index lookup, and compiled output (`Output`) back to sources
   - `src/parse.rs` — parses one module with oxc into imports, exports, re-exports and requests (including `require`, type imports, reference directives and `new URL(…, import.meta.url)`)
+  - `src/quoted.rs` — reads a quoted value at the start of a text
   - `src/analyze.rs` — resolves imports, walks the module graph from the entries and builds the `Report` (unused files, exports and dependencies; unlisted dependencies; unresolved imports)
   - `src/analyze/tests.rs` — tests of the whole analysis: a workspace on disk to its `Report`
   - `src/fixture.rs` — test-only: writes a set of files for a test

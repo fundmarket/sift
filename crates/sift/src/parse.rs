@@ -1,3 +1,4 @@
+use crate::quoted::quoted;
 use crate::specifier::is_bare;
 use anyhow::Context;
 use anyhow::bail;
@@ -387,9 +388,7 @@ fn reference_directives<'a>(
 fn attribute_value<'a>(mut attributes: &'a str, name: &str) -> Option<&'a str> {
     loop {
         let (key, rest) = attributes.split_once('=')?;
-        let rest = rest.trim_start();
-        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        let (value, rest) = rest[1..].split_once(quote)?;
+        let (value, rest) = quoted(rest.trim_start())?;
         if key.trim() == name {
             return Some(value.trim());
         }

@@ -12,6 +12,7 @@ mod config;
 mod fixture;
 mod members;
 mod parse;
+mod quoted;
 mod resolve;
 mod specifier;
 mod subpaths;

@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::config::PackageConfig;
 use crate::members::package_dirs;
+use crate::quoted::quoted;
 use crate::resolve::Output;
 use crate::resolve::candidates;
 use crate::resolve::names_file;
@@ -165,7 +166,7 @@ impl Package {
                     .collect()
             });
         let mut run_entries =
-            run_entries(dir, &files, &package_config, &config.path, resolve_path)?;
+            run_entries(dir, &file_set, &package_config, &config.path, resolve_path)?;
         run_entries.extend(bin_targets(&manifest).into_iter().filter_map(resolve_path));
 
         let mut implicit_uses = tsconfigs.packages;
@@ -307,12 +308,11 @@ fn bin_targets(manifest: &Value) -> Vec<&str> {
 
 fn run_entries(
     dir: &Path,
-    files: &[PathBuf],
+    files: &BTreeSet<PathBuf>,
     config: &PackageConfig,
     config_path: &Path,
     resolve_path: impl Fn(&str) -> Option<PathBuf>,
 ) -> anyhow::Result<BTreeSet<PathBuf>> {
-    let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
     let mut entries = BTreeSet::new();
 
     let html = dir.join("index.html");
@@ -338,7 +338,7 @@ fn run_entries(
     }
 
     for entry in &config.entries {
-        let Some(path) = resolve_file(&normalize(&dir.join(entry)), &file_set) else {
+        let Some(path) = resolve_file(&normalize(&dir.join(entry)), files) else {
             bail!(
                 "{}: entry {entry:?} not found in {}",
                 config_path.display(),
@@ -398,11 +398,7 @@ fn css_uses(css: &[PathBuf], uses: &mut BTreeSet<String>) -> anyhow::Result<()> 
         let text = read_text(file)?;
         for at_rule in ["@import", "@plugin"] {
             for rest in text.split(at_rule).skip(1) {
-                let rest = rest.trim_start();
-                let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-                    continue;
-                };
-                if let Some(spec) = rest[1..].split(quote).next()
+                if let Some((spec, _)) = quoted(rest.trim_start())
                     && is_bare(spec)
                 {
                     uses.insert(package_name(spec).to_string());
@@ -416,10 +412,7 @@ fn css_uses(css: &[PathBuf], uses: &mut BTreeSet<String>) -> anyhow::Result<()> 
 fn attribute_values<'a>(text: &'a str, attribute: &str) -> Vec<&'a str> {
     text.split(attribute)
         .skip(1)
-        .filter_map(|rest| {
-            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-            rest[1..].split(quote).next()
-        })
+        .filter_map(|rest| Some(quoted(rest)?.0))
         .collect()
 }
 
