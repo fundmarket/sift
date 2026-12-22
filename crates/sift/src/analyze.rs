@@ -16,52 +16,6 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
 
-/// Node.js modules importable without the `node:` prefix.
-const BUILTINS: &[&str] = &[
-    "assert",
-    "async_hooks",
-    "buffer",
-    "child_process",
-    "cluster",
-    "console",
-    "constants",
-    "crypto",
-    "dgram",
-    "diagnostics_channel",
-    "dns",
-    "domain",
-    "events",
-    "fs",
-    "http",
-    "http2",
-    "https",
-    "inspector",
-    "module",
-    "net",
-    "os",
-    "path",
-    "perf_hooks",
-    "process",
-    "punycode",
-    "querystring",
-    "readline",
-    "repl",
-    "stream",
-    "string_decoder",
-    "sys",
-    "timers",
-    "tls",
-    "trace_events",
-    "tty",
-    "url",
-    "util",
-    "v8",
-    "vm",
-    "wasi",
-    "worker_threads",
-    "zlib",
-];
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub unused_files: Vec<PathBuf>,
@@ -96,7 +50,10 @@ enum Target {
         name: String,
         module: Option<usize>,
     },
+    /// A Node.js module, named with the `node:` prefix.
     Builtin,
+    /// Any other URL-like specifier (`virtual:`, `data:`, `https:`).
+    External,
     Asset,
     Unresolved,
 }
@@ -293,7 +250,7 @@ fn resolve(
         return target;
     }
     let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
-    if specifier.starts_with("node:") || BUILTINS.contains(&package_name(specifier)) {
+    if specifier.starts_with("node:") {
         return Target::Builtin;
     }
     if specifier.starts_with('.') || specifier.starts_with('/') {
@@ -305,7 +262,7 @@ fn resolve(
         };
     }
     if !is_bare(specifier) {
-        return Target::Builtin;
+        return Target::External;
     }
     let name = package_name(specifier);
     let module = workspace.package(name).and_then(|p| {
@@ -714,7 +671,7 @@ mod tests {
                 ),
                 (
                     "packages/app/src/main.ts",
-                    "import \"config\";\nimport \"util/a\";\nimport \"#/b\";\nimport \"#/style.css?inline\";\nimport { button } from \"@ui/button\";\nimport \"react\";\nimport \"fs\";\nimport \"zod\";\nimport \"#/../src/c.js\";\nbutton;\n",
+                    "import \"config\";\nimport \"util/a\";\nimport \"#/b\";\nimport \"#/style.css?inline\";\nimport { button } from \"@ui/button\";\nimport \"react\";\nimport \"node:fs\";\nimport \"zod\";\nimport \"#/../src/c.js\";\nbutton;\n",
                 ),
                 ("packages/app/src/settings.ts", ""),
                 ("packages/app/src/util/a.ts", ""),
@@ -913,5 +870,52 @@ export type T = import("typedep").T;
             names(&report.unused_dependencies),
             ["package.json:idle-both"]
         );
+    }
+
+    #[test]
+    fn only_node_prefixed_specifiers_are_builtins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            &[
+                ("package.json", r#"{ "workspaces": ["browser", "server"] }"#),
+                (
+                    "browser/package.json",
+                    r#"{
+                "name": "browser", "main": "index.ts",
+                "dependencies": { "events": "3" },
+                "devDependencies": { "@types/node": "24" }
+            }"#,
+                ),
+                (
+                    "browser/index.ts",
+                    "import \"events\";\nimport \"fs/promises\";\nimport \"virtual:pwa\";\nimport \"https://example.com/x.js\";\nimport \"data:text/javascript,0\";\n",
+                ),
+                (
+                    "server/package.json",
+                    r#"{
+                "name": "server", "main": "index.ts",
+                "devDependencies": { "@types/node": "24" }
+            }"#,
+                ),
+                ("server/index.ts", "import \"node:fs\";\n"),
+            ],
+        );
+
+        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let report = analyze(&workspace).unwrap();
+
+        assert_eq!(names(&report.unlisted_dependencies), ["index.ts:fs"]);
+        assert_eq!(
+            names(&report.unused_dependencies),
+            ["package.json:@types/node"]
+        );
+        assert!(
+            report.unused_dependencies[0]
+                .path
+                .ends_with("browser/package.json")
+        );
+        assert!(report.unresolved_imports.is_empty());
     }
 }

@@ -36,6 +36,8 @@ Dependencies count as used when imported in any of those ways, run from `scripts
 
 Imports matching `paths` in one of the package's `tsconfig*.json` files (including inherited `paths`) resolve to the aliased file. When no target exists, the import is taken for a package.
 
+Node.js builtins must be imported with the `node:` prefix (`node:fs`). A bare `fs` or `events` is taken for an npm package of that name, so it's reported as an unlisted dependency unless declared; fix it by adding the prefix. Only `node:` imports count as using `@types/node`. Other URL-like imports (`virtual:`, `data:`, `https:`) are ignored.
+
 ## Handling findings
 
 Before deleting something sift reports, check whether it's started some way sift can't see (a deploy config, a Dockerfile, a cron job). If it is, add it to `sift.toml` rather than deleting it:
