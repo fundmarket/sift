@@ -19,10 +19,14 @@ mod tsconfig;
 mod workspace;
 
 use crate::analyze::Located;
+use crate::analyze::Report;
 use crate::analyze::analyze;
 use crate::config::Config;
 use crate::workspace::Workspace;
+use anyhow::Context;
 use clap::Parser;
+use std::io::ErrorKind;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -59,29 +63,48 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     let workspace = Workspace::load(&args.root, &config)?;
     let report = analyze(&workspace)?;
 
-    let rel = |p: &std::path::Path| workspace.relative(p).display().to_string();
-    let section = |title: &str, items: &[Located]| {
-        if items.is_empty() {
-            return;
-        }
-        println!("{title} ({})", items.len());
-        for item in items {
-            println!("  {}:{}  {}", rel(&item.path), item.line, item.name);
-        }
-        println!();
-    };
-
-    if !report.unused_files.is_empty() {
-        println!("Unused files ({})", report.unused_files.len());
-        for file in &report.unused_files {
-            println!("  {}", rel(file));
-        }
-        println!();
+    match write_report(&mut std::io::stdout().lock(), &workspace, &report) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e).context("writing the report"),
+        _ => Ok(report.is_empty()),
     }
-    section("Unused exports", &report.unused_exports);
-    section("Unused dependencies", &report.unused_dependencies);
-    section("Unlisted dependencies", &report.unlisted_dependencies);
-    section("Unresolved imports", &report.unresolved_imports);
+}
 
-    Ok(report.is_empty())
+fn write_report(
+    out: &mut impl Write,
+    workspace: &Workspace,
+    report: &Report,
+) -> std::io::Result<()> {
+    if !report.unused_files.is_empty() {
+        writeln!(out, "Unused files ({})", report.unused_files.len())?;
+        for file in &report.unused_files {
+            writeln!(out, "  {}", workspace.relative(file).display())?;
+        }
+        writeln!(out)?;
+    }
+    for (title, items) in [
+        ("Unused exports", &report.unused_exports),
+        ("Unused dependencies", &report.unused_dependencies),
+        ("Unlisted dependencies", &report.unlisted_dependencies),
+        ("Unresolved imports", &report.unresolved_imports),
+    ] {
+        write_section(out, workspace, title, items)?;
+    }
+    out.flush()
+}
+
+fn write_section(
+    out: &mut impl Write,
+    workspace: &Workspace,
+    title: &str,
+    items: &[Located],
+) -> std::io::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "{title} ({})", items.len())?;
+    for item in items {
+        let path = workspace.relative(&item.path).display();
+        writeln!(out, "  {path}:{}  {}", item.line, item.name)?;
+    }
+    writeln!(out)
 }
