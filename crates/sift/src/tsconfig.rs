@@ -96,7 +96,9 @@ fn resolve(
         let parent_path = if parent_path.is_file() {
             parent_path
         } else {
-            parent_path.with_extension("json")
+            let mut with_json = parent_path.into_os_string();
+            with_json.push(".json");
+            PathBuf::from(with_json)
         };
         let inherited = resolve(&parent_path, packages, stack)?;
         resolved.out_dir = inherited.out_dir.or(resolved.out_dir);
@@ -167,6 +169,28 @@ mod tests {
         assert_eq!(
             configs.packages.into_iter().collect::<Vec<_>>(),
             ["@tsconfig/node24", "@types/node", "node"]
+        );
+    }
+
+    #[test]
+    fn extends_a_dotted_name_without_its_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+        write(
+            "tsconfig.base.json",
+            r#"{ "compilerOptions": { "outDir": "out" } }"#,
+        );
+        write("tsconfig.json", r#"{ "extends": "./tsconfig.base" }"#);
+
+        let configs = load(root).unwrap();
+
+        assert_eq!(
+            configs.outputs,
+            [Output {
+                out_dir: root.join("out"),
+                root_dir: root.to_path_buf()
+            }]
         );
     }
 }
