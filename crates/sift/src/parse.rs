@@ -130,13 +130,6 @@ pub fn parse_source(path: &Path, source: &str) -> anyhow::Result<ModuleFacts> {
             });
         }
     }
-    for dynamic in &record.dynamic_imports {
-        let text =
-            &source[dynamic.module_request.start as usize..dynamic.module_request.end as usize];
-        if let Some(specifier) = string_literal(text) {
-            facts.request_all(specifier.to_string(), lines.line(dynamic.span));
-        }
-    }
 
     let semantic = SemanticBuilder::new()
         .with_build_nodes(true)
@@ -150,6 +143,11 @@ pub fn parse_source(path: &Path, source: &str) -> anyhow::Result<ModuleFacts> {
     }
     for node in semantic.nodes().iter() {
         match node.kind() {
+            AstKind::ImportExpression(import) => {
+                if let Some(specifier) = literal(&import.source) {
+                    facts.request_all(specifier.to_string(), lines.line(import.span));
+                }
+            }
             AstKind::CallExpression(call) => {
                 if let Some(specifier) = required(call, &semantic) {
                     facts.request_all(specifier.to_string(), lines.line(call.span));
@@ -248,16 +246,6 @@ fn export_name(entry: &ExportEntry<'_>) -> Option<String> {
         ExportExportName::Default(_) => Some("default".to_string()),
         ExportExportName::Null => None,
     }
-}
-
-fn string_literal(text: &str) -> Option<&str> {
-    let text = text.trim();
-    let quote = text.chars().next()?;
-    if !matches!(quote, '"' | '\'' | '`') || !text.ends_with(quote) || text.len() < 2 {
-        return None;
-    }
-    let inner = &text[1..text.len() - 1];
-    (quote != '`' || !inner.contains("${")).then_some(inner)
 }
 
 /// `x` in `require("x")`, unless `require` is a binding of the module's own.
@@ -534,6 +522,27 @@ mod tests {
             .uses
             .iter()
             .any(|u| u.specifier == specifier && u.binding == Binding::All)
+    }
+
+    #[test]
+    fn dynamic_imports() {
+        let f = facts(
+            "import(\"./a.js\");\nimport(`./b.js`);\nf(\n  import(\"./c.json\", { with: { type: \"json\" } }),\n);\nimport((\"./d.js\" as string));\n",
+        );
+        assert_eq!(
+            specifiers(&f.requests),
+            [("./a.js", 1), ("./b.js", 2), ("./c.json", 4), ("./d.js", 6)]
+        );
+        assert!(uses_all(&f, "./c.json"));
+    }
+
+    #[test]
+    fn computed_dynamic_imports_are_ignored() {
+        let f = facts(
+            "import(\"./pages/\" + n + \".js\");\nimport(\"a\" + n + \"b\");\nimport(`a` + n + `b`);\nimport(`./${n}.js`);\nimport(n);\n",
+        );
+        assert!(f.requests.is_empty());
+        assert!(f.uses.is_empty());
     }
 
     #[test]
