@@ -40,7 +40,7 @@ pub struct Package {
     pub imports: Subpaths,
     /// Modules other packages import this package through.
     pub public_entries: BTreeSet<PathBuf>,
-    /// Modules run directly (`index.html`, tests, tool configs, `sift.toml`
+    /// Modules run directly (`bin`, `index.html`, tests, tool configs, `sift.toml`
     /// entries), whose exports nobody imports.
     pub run_entries: BTreeSet<PathBuf>,
     pub files: Vec<PathBuf>,
@@ -146,7 +146,8 @@ impl Package {
                     .map(str::to_string)
                     .collect()
             });
-        let run_entries = run_entries(dir, &files, &package_config, resolve_path)?;
+        let mut run_entries = run_entries(dir, &files, &package_config, resolve_path)?;
+        run_entries.extend(bin_targets(&manifest).into_iter().filter_map(resolve_path));
 
         let mut implicit_uses = tsconfigs.packages;
         script_commands(root, dir, &scripts, &declared, &mut implicit_uses);
@@ -326,6 +327,15 @@ pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
         candidates.push(base.join(index));
     }
     candidates.into_iter().find(|c| files.contains(c))
+}
+
+/// The files `bin` names, either one or an object of command name → path.
+fn bin_targets(manifest: &Value) -> Vec<&str> {
+    match manifest.get("bin") {
+        Some(Value::String(path)) => vec![path],
+        Some(Value::Object(bins)) => bins.values().filter_map(Value::as_str).collect(),
+        _ => vec![],
+    }
 }
 
 fn run_entries(
@@ -542,6 +552,41 @@ mod tests {
         assert_eq!(package_name("@sentry/node"), "@sentry/node");
         assert_eq!(package_name("@fundmarket/trpc/admin"), "@fundmarket/trpc");
         assert_eq!(types_package("@koa/router"), "@types/koa__router");
+    }
+
+    #[test]
+    fn bin_targets_are_run_entries() {
+        for (bin, expected) in [
+            (r#""./dist/cli.js""#, &["src/cli.ts"][..]),
+            (
+                r#"{ "a": "dist/cli.js", "b": "./bin/b.mjs", "c": "./bin/gone.js" }"#,
+                &["bin/b.mjs", "src/cli.ts"],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = format!(r#"{{ "name": "a", "bin": {bin} }}"#);
+            for (path, text) in [
+                ("package.json", r#"{ "workspaces": ["a"] }"#),
+                ("a/package.json", &manifest),
+                (
+                    "a/tsconfig.json",
+                    r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src" } }"#,
+                ),
+                ("a/src/cli.ts", ""),
+                ("a/src/other.ts", ""),
+                ("a/bin/b.mjs", ""),
+            ] {
+                let path = dir.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+
+            let workspace = Workspace::load(dir.path(), &Config::default()).unwrap();
+
+            let package = &workspace.packages[0];
+            let expected: BTreeSet<_> = expected.iter().map(|p| package.dir.join(p)).collect();
+            assert_eq!(package.run_entries, expected, "{bin}");
+        }
     }
 
     #[test]

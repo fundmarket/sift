@@ -28,6 +28,7 @@ A module is reached through `import`/`export … from`, `import()`, `require("x"
 ## What counts as an entry point
 
 - `main` and `exports` in each `package.json`, mapped from compiled output back to sources via each `tsconfig*.json`'s `outDir`/`rootDir`. Every source file a `*` pattern in `exports` matches is an entry point, unless a `null` target excludes it. When a package has `exports`, only the subpaths it lists can be imported
+- Files named in `bin`, mapped to sources the same way
 - `src=` paths in `index.html`
 - Files directly in `tests/`, `vite.config.*`, `vitest.config.*`, `tailwind.config.*` and `.d.ts` files
 - `entries` in `sift.toml`
