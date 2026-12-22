@@ -918,4 +918,65 @@ export type T = import("typedep").T;
         );
         assert!(report.unresolved_imports.is_empty());
     }
+
+    #[test]
+    fn nested_package_owns_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            &[
+                ("package.json", r#"{ "workspaces": ["packages/**"] }"#),
+                (
+                    "packages/outer/package.json",
+                    r#"{
+                "name": "outer", "main": "index.ts",
+                "dependencies": { "zod": "4", "tailwindcss": "4" }
+            }"#,
+                ),
+                ("packages/outer/index.ts", "export {};\n"),
+                (
+                    "packages/outer/inner/package.json",
+                    r#"{
+                "name": "inner", "main": "index.ts",
+                "dependencies": { "zod": "4", "tailwindcss": "4" }
+            }"#,
+                ),
+                ("packages/outer/inner/index.ts", "import \"zod\";\n"),
+                (
+                    "packages/outer/inner/style.css",
+                    "@import \"tailwindcss\";\n",
+                ),
+            ],
+        );
+
+        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let files: Vec<_> = workspace
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.files.clone()))
+            .collect();
+        let outer = workspace.root.join("packages/outer");
+        assert_eq!(
+            files,
+            [
+                ("outer", vec![outer.join("index.ts")]),
+                ("inner", vec![outer.join("inner/index.ts")]),
+            ]
+        );
+
+        let report = analyze(&workspace).unwrap();
+        assert!(report.unused_files.is_empty());
+        assert!(report.unlisted_dependencies.is_empty());
+        assert_eq!(
+            names(&report.unused_dependencies),
+            ["package.json:tailwindcss", "package.json:zod"]
+        );
+        assert!(
+            report
+                .unused_dependencies
+                .iter()
+                .all(|d| d.path == outer.join("package.json"))
+        );
+    }
 }

@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::config::PackageConfig;
+use crate::members::package_dirs;
 use crate::tsconfig;
 use crate::tsconfig::Output;
 use crate::tsconfig::Paths;
@@ -62,24 +63,12 @@ impl Workspace {
             );
         };
 
-        let mut dirs = Vec::new();
-        for glob in globs.iter().filter_map(Value::as_str) {
-            if let Some(parent) = glob.strip_suffix("/*") {
-                let mut children: Vec<_> = std::fs::read_dir(root.join(parent))?
-                    .filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .filter(|p| p.join("package.json").is_file())
-                    .collect();
-                children.sort();
-                dirs.extend(children);
-            } else {
-                dirs.push(root.join(glob));
-            }
-        }
+        let globs: Vec<&str> = globs.iter().filter_map(Value::as_str).collect();
+        let dirs = package_dirs(&root, &globs)?;
 
         let mut packages = Vec::new();
-        for dir in dirs {
-            packages.push(Package::load(&root, &dir, config)?);
+        for dir in &dirs {
+            packages.push(Package::load(&root, dir, &dirs, config)?);
         }
         for name in config.packages.keys() {
             if !packages.iter().any(|p| &p.name == name) {
@@ -93,8 +82,10 @@ impl Workspace {
         self.packages.iter().find(|p| p.name == name)
     }
 
+    /// The innermost package holding `file`.
     pub fn package_of(&self, file: &Path) -> Option<usize> {
-        self.packages.iter().position(|p| file.starts_with(&p.dir))
+        file.ancestors()
+            .find_map(|dir| self.packages.iter().position(|p| p.dir == dir))
     }
 
     /// The module at an absolute path, which may lie in compiled output.
@@ -109,7 +100,12 @@ impl Workspace {
 }
 
 impl Package {
-    fn load(root: &Path, dir: &Path, config: &Config) -> anyhow::Result<Self> {
+    fn load(
+        root: &Path,
+        dir: &Path,
+        package_dirs: &BTreeSet<PathBuf>,
+        config: &Config,
+    ) -> anyhow::Result<Self> {
         let manifest_path = dir.join("package.json");
         let manifest = read_json(&manifest_path)?;
         let name = manifest
@@ -126,7 +122,7 @@ impl Package {
 
         let tsconfigs = tsconfig::load(dir)?;
         let outputs = tsconfigs.outputs;
-        let walked = walk(dir, &outputs)?;
+        let walked = walk(dir, &outputs, package_dirs)?;
         let files = with_extensions(&walked, SOURCE_EXTENSIONS);
         let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
 
@@ -379,16 +375,24 @@ fn attribute_values<'a>(text: &'a str, attribute: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Every file in the package except those `.gitignore` excludes, dependencies
-/// and compiled output.
-fn walk(dir: &Path, outputs: &[Output]) -> anyhow::Result<Vec<PathBuf>> {
-    let out_dirs: Vec<PathBuf> = outputs.iter().map(|o| o.out_dir.clone()).collect();
+/// Every file in the package except those `.gitignore` excludes, dependencies,
+/// compiled output and packages nested in it.
+fn walk(
+    dir: &Path,
+    outputs: &[Output],
+    package_dirs: &BTreeSet<PathBuf>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let skipped: BTreeSet<PathBuf> = outputs
+        .iter()
+        .map(|o| o.out_dir.clone())
+        .chain(package_dirs.iter().filter(|d| *d != dir).cloned())
+        .collect();
     let walker = ignore::WalkBuilder::new(dir)
         .git_global(false)
         .git_exclude(false)
         .ignore(false)
         .filter_entry(move |entry| {
-            entry.file_name() != "node_modules" && !out_dirs.iter().any(|d| d == entry.path())
+            entry.file_name() != "node_modules" && !skipped.contains(entry.path())
         })
         .build();
     let mut files = Vec::new();

@@ -12,6 +12,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 anyhow        = { version = "1.0.105" }
 clap          = { version = "4.6.10", features = ["derive", "env"] }
+globset       = { version = "0.4.22", default-features = false }
 ignore        = { version = "0.4.35" }
 jsonc-parser  = { version = "0.34.2", default-features = false, features = ["serde"] }
 oxc_allocator = { version = "0.163.0" }

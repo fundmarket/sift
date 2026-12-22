@@ -15,7 +15,7 @@ sift --root path/to/repo  # elsewhere
 sift --config other.toml  # must exist; defaults to <root>/sift.toml, if there is one
 ```
 
-The root `package.json` must have a `workspaces` array (`packages/*` style globs or plain paths). Exit codes: `0` no findings, `1` findings, `2` error (message on stderr). Output is plain text, one section per kind, each line `path:line  name` relative to the root:
+The root `package.json` must have a `workspaces` array of directories and globs: `packages/*`, `packages/**`, `packages/*-service`, and `!packages/legacy` to exclude a match wherever it's listed. As in npm, `*` doesn't cross a `/`, and matches without a `package.json` or in `node_modules` are skipped. A package nested in another owns its own files. Exit codes: `0` no findings, `1` findings, `2` error (message on stderr). Output is plain text, one section per kind, each line `path:line  name` relative to the root:
 
 - **Unused files** — source files no entry point reaches
 - **Unused exports** — exports no reachable module imports and their own module doesn't reference

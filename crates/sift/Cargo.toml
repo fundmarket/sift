@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow        = { workspace = true }
 clap          = { workspace = true }
+globset       = { workspace = true }
 ignore        = { workspace = true }
 jsonc-parser  = { workspace = true }
 oxc_allocator = { workspace = true }

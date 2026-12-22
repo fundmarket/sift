@@ -9,6 +9,7 @@
 
 mod analyze;
 mod config;
+mod members;
 mod parse;
 mod tsconfig;
 mod workspace;
