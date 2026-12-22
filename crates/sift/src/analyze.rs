@@ -15,7 +15,6 @@ use crate::workspace::is_declaration;
 use anyhow::Context;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -65,7 +64,7 @@ struct Module {
     path: PathBuf,
     package: usize,
     facts: ModuleFacts,
-    targets: HashMap<String, Targets>,
+    targets: BTreeMap<String, Targets>,
     /// In the order of `facts.type_requests`.
     type_targets: Vec<Targets>,
     url_targets: Vec<usize>,
@@ -143,11 +142,6 @@ impl Module {
 
 pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     let resolver = Resolver::new(workspace);
-    let modules = resolver
-        .files()
-        .map(|path| Module::load(&resolver, path))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
     let packages = &workspace.packages;
     let run_entries: BTreeSet<usize> = packages
         .iter()
@@ -157,54 +151,59 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
         .iter()
         .flat_map(|p| resolver.ids(p.public_entries()))
         .collect();
-    let reachable = reachable(&modules, public_entries.union(&run_entries).copied());
-    let marker = Marker::mark_uses(&modules, &reachable);
+    let modules = walk(&resolver, public_entries.union(&run_entries).copied())?;
+    let marker = Marker::mark_uses(&modules);
 
     let mut report = Report::default();
-    report_files(workspace, &modules, &reachable, &mut report);
-    for &m in &reachable {
-        report_unresolved_imports(&modules[m], &mut report);
-        if !run_entries.contains(&m) {
-            report_exports(m, &marker, &mut report);
+    report_files(workspace, &resolver, &modules, &mut report);
+    for (m, module) in &modules {
+        report_unresolved_imports(module, &mut report);
+        if !run_entries.contains(m) {
+            report_exports(*m, &marker, &mut report);
         }
     }
-    report_dependencies(workspace, &resolver, &modules, &reachable, &mut report)?;
+    report_dependencies(workspace, &resolver, &modules, &mut report)?;
     report.sort();
     Ok(report)
 }
 
-fn reachable(modules: &[Module], roots: impl Iterator<Item = usize>) -> HashSet<usize> {
-    let mut seen = HashSet::new();
+/// The modules reachable from `roots`, by id. No other file is parsed, so it may
+/// be broken.
+fn walk(
+    resolver: &Resolver<'_>,
+    roots: impl Iterator<Item = usize>,
+) -> anyhow::Result<BTreeMap<usize, Module>> {
+    let mut modules = BTreeMap::new();
     let mut queue: VecDeque<usize> = roots.collect();
     while let Some(m) = queue.pop_front() {
-        if !seen.insert(m) {
+        if modules.contains_key(&m) {
             continue;
         }
-        queue.extend(modules[m].targets.values().flat_map(Targets::modules));
-        queue.extend(modules[m].referenced());
+        let module = Module::load(resolver, &resolver.paths()[m])?;
+        queue.extend(module.targets.values().flat_map(Targets::modules));
+        queue.extend(module.referenced());
+        modules.insert(m, module);
     }
-    seen
+    Ok(modules)
 }
 
 /// Propagates uses of exported names through re-exports to the modules that
 /// declare them.
 struct Marker<'a> {
-    modules: &'a [Module],
+    modules: &'a BTreeMap<usize, Module>,
     used: HashSet<(usize, String)>,
     /// Modules whose every export counts as used.
     all: HashSet<usize>,
 }
 
 impl<'a> Marker<'a> {
-    /// Marks every use in the reachable modules.
-    fn mark_uses(modules: &'a [Module], reachable: &HashSet<usize>) -> Self {
+    fn mark_uses(modules: &'a BTreeMap<usize, Module>) -> Self {
         let mut marker = Self {
             modules,
             used: HashSet::new(),
             all: HashSet::new(),
         };
-        for &m in reachable {
-            let module = &modules[m];
+        for module in modules.values() {
             for u in &module.facts.uses {
                 for target in module.modules(&u.specifier) {
                     marker.mark_binding(target, &u.binding);
@@ -229,7 +228,7 @@ impl<'a> Marker<'a> {
             return;
         }
         let modules = self.modules;
-        let module = &modules[m];
+        let module = &modules[&m];
         if module.facts.exports.iter().any(|e| e.name == name) {
             return;
         }
@@ -251,7 +250,7 @@ impl<'a> Marker<'a> {
             return;
         }
         let modules = self.modules;
-        let module = &modules[m];
+        let module = &modules[&m];
         let names: Vec<String> = module
             .facts
             .exports
@@ -270,17 +269,18 @@ impl<'a> Marker<'a> {
 
 fn report_files(
     workspace: &Workspace,
-    modules: &[Module],
-    reachable: &HashSet<usize>,
+    resolver: &Resolver<'_>,
+    modules: &BTreeMap<usize, Module>,
     report: &mut Report,
 ) {
-    for (m, module) in modules.iter().enumerate() {
-        let package = &workspace.packages[module.package];
-        if !reachable.contains(&m)
-            && !is_declaration(&module.path)
-            && !package.is_hidden(&module.path)
-        {
-            report.unused_files.push(module.path.clone());
+    for (m, path) in resolver.paths().iter().enumerate() {
+        let is_hidden = || {
+            resolver
+                .package_of(path)
+                .is_some_and(|p| workspace.packages[p].is_hidden(path))
+        };
+        if !modules.contains_key(&m) && !is_declaration(path) && !is_hidden() {
+            report.unused_files.push(path.clone());
         }
     }
 }
@@ -301,7 +301,7 @@ fn report_exports(m: usize, marker: &Marker<'_>, report: &mut Report) {
     if marker.all.contains(&m) {
         return;
     }
-    let module = &marker.modules[m];
+    let module = &marker.modules[&m];
     let unused = module
         .facts
         .exports
@@ -322,8 +322,7 @@ fn report_exports(m: usize, marker: &Marker<'_>, report: &mut Report) {
 fn report_dependencies(
     workspace: &Workspace,
     resolver: &Resolver<'_>,
-    modules: &[Module],
-    reachable: &HashSet<usize>,
+    modules: &BTreeMap<usize, Module>,
     report: &mut Report,
 ) -> anyhow::Result<()> {
     let mut used: Vec<BTreeSet<String>> = workspace
@@ -333,8 +332,7 @@ fn report_dependencies(
         .collect();
     let mut unlisted: BTreeMap<(PathBuf, String), u32> = BTreeMap::new();
 
-    for &m in reachable {
-        let module = &modules[m];
+    for module in modules.values() {
         let package = &workspace.packages[module.package];
         let used = &mut used[module.package];
         let requests = module.requests().map(|(r, targets)| (r, targets, false));

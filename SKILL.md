@@ -19,7 +19,7 @@ Install the workspace's dependencies first (`npm install`): sift reads which com
 
 The root `package.json` must have a `workspaces` array of directories and globs: `packages/*`, `packages/**`, `packages/*-service`, and `!packages/legacy` to exclude a match wherever it's listed. As in npm, `*` doesn't cross a `/`, and matches without a `package.json` or in `node_modules` are skipped. A package nested in another owns its own files. Exit codes: `0` no findings, `1` findings, `2` error (message on stderr). Output is plain text, one section per kind, each line `path:line  name` relative to the root:
 
-- **Unused files** — source files no entry point reaches, except hidden ones
+- **Unused files** — source files no entry point reaches, except hidden ones. They aren't parsed, so they may hold syntax errors; a reachable file that doesn't parse is an error
 - **Unused exports** — exports no reachable module imports and their own module doesn't reference
 - **Unused dependencies** — `dependencies`/`devDependencies` no reachable module of that package names
 - **Unlisted dependencies** — packages imported but not declared in the importing package's manifest (`peerDependencies` and `optionalDependencies` count as declared, and are never reported as unused)

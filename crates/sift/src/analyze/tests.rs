@@ -899,6 +899,7 @@ fn hidden_files_report(manifest: &str, entries: &str) -> Report {
             ),
             ("app/.storybook/helper.ts", "export const x = 1;\n"),
             ("app/.storybook/other.ts", "import \"other\";\n"),
+            ("app/.storybook/broken.ts", "let = = ;\n"),
             ("app/.storybook/env.d.ts", "import \"other\";\n"),
             ("app/.storybook/style.css", "@import \"other\";\n"),
             ("app/tests/.setup.ts", "import \"other\";\n"),
@@ -1163,5 +1164,51 @@ fn unused_dependencies_are_located_in_their_section() {
             .map(|d| (d.name.as_str(), d.line))
             .collect();
         assert_eq!(lines, expected, "{manifest}");
+    }
+}
+
+#[test]
+fn only_reachable_files_are_parsed() {
+    let report = analyze_app(
+        r#"{ "name": "app" }"#,
+        &[
+            ("src/main.ts", "import \"./used.js\";\n"),
+            ("src/used.ts", ""),
+            ("src/broken.js", "import \"./behind.js\";\nlet = = ;\n"),
+            ("src/behind.js", "let = = ;\n"),
+        ],
+    );
+    assert_eq!(unused_files(&report), ["behind.js", "broken.js"]);
+    assert_eq!(
+        Report {
+            unused_files: vec![],
+            ..report
+        },
+        Report::default()
+    );
+}
+
+#[test]
+fn first_reachable_file_that_does_not_parse_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{ "workspaces": ["a"] }"#),
+            ("a/package.json", r#"{ "name": "a", "main": "main.ts" }"#),
+            (
+                "a/main.ts",
+                "import \"./z.js\";\nimport \"./y.js\";\nimport \"./x.js\";\n",
+            ),
+            ("a/a.ts", "let = = ;\n"),
+            ("a/x.ts", "import \"./a.js\";\n"),
+            ("a/y.ts", "let = = ;\n"),
+            ("a/z.ts", "let = = ;\n"),
+        ],
+    );
+    let workspace = Workspace::load(dir.path(), &Config::default()).unwrap();
+    for _ in 0..10 {
+        let error = analyze(&workspace).unwrap_err().to_string();
+        assert!(error.contains("a/y.ts: parse error"), "{error}");
     }
 }

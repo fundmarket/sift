@@ -79,6 +79,8 @@ impl Target {
 /// order of their paths.
 pub struct Resolver<'a> {
     workspace: &'a Workspace,
+    paths: Vec<PathBuf>,
+    /// `paths`, to look files up in.
     files: BTreeSet<PathBuf>,
     ids: HashMap<PathBuf, usize>,
     packages_by_name: HashMap<&'a str, &'a Package>,
@@ -100,6 +102,7 @@ impl<'a> Resolver<'a> {
             .collect();
         Self {
             workspace,
+            paths: files.iter().cloned().collect(),
             files,
             ids,
             // Reversed, so that the first of several packages with a name wins.
@@ -116,9 +119,9 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Every module of the workspace, in the order of their ids.
-    pub fn files(&self) -> impl Iterator<Item = &Path> {
-        self.files.iter().map(PathBuf::as_path)
+    /// Every module of the workspace, reachable or not; its index is its id.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
     }
 
     pub fn ids(
