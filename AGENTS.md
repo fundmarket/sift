@@ -31,6 +31,7 @@ The following is an overview of the contents of this workspace. Make sure to upd
   - `src/analyze.rs` — resolves imports, walks the module graph from the entries and builds the `Report` (unused files, exports and dependencies; unlisted dependencies; unresolved imports)
   - `src/analyze/tests.rs` — tests of the whole analysis: a workspace on disk to its `Report`
   - `src/fixture.rs` — test-only: writes a set of files for a test
+  - `tests/cli.rs` — end-to-end tests that run the binary against small workspaces: exit codes, report format, `--root`, `--config` and config errors
 
 Run `mise fix` after a round of changes.
 
