@@ -1,10 +1,10 @@
+mod resolver;
+
+use self::resolver::Resolver;
+use self::resolver::Target;
 use crate::parse::Binding;
 use crate::parse::ModuleFacts;
 use crate::parse::parse_file;
-use crate::resolve::names_file;
-use crate::resolve::normalize;
-use crate::resolve::resolve_file;
-use crate::specifier::is_bare;
 use crate::specifier::package_name;
 use crate::specifier::types_package;
 use crate::workspace::Package;
@@ -44,55 +44,6 @@ impl Report {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Target {
-    Module(usize),
-    /// A bare specifier; `module` is set when it names a module in the workspace,
-    /// `unresolved` when it names a workspace package but no file in it.
-    Package {
-        name: String,
-        module: Option<usize>,
-        unresolved: bool,
-    },
-    /// A `#name` import, whose conditions can name a module as well as packages.
-    Conditional(Vec<Target>),
-    /// A Node.js module, named with the `node:` prefix.
-    Builtin,
-    /// Any other URL-like specifier (`virtual:`, `data:`, `https:`).
-    External,
-    Asset,
-    Unresolved,
-}
-
-impl Target {
-    fn module(&self) -> Option<usize> {
-        match self {
-            Self::Conditional(targets) => targets.iter().find_map(Self::module),
-            Self::Module(m)
-            | Self::Package {
-                module: Some(m), ..
-            } => Some(*m),
-            _ => None,
-        }
-    }
-
-    fn is_unresolved(&self) -> bool {
-        match self {
-            Self::Conditional(targets) => targets.iter().all(Self::is_unresolved),
-            Self::Package { unresolved, .. } => *unresolved,
-            Self::Unresolved => true,
-            _ => false,
-        }
-    }
-
-    fn alternatives(&self) -> &[Self] {
-        match self {
-            Self::Conditional(targets) => targets,
-            target => std::slice::from_ref(target),
-        }
-    }
-}
-
 struct Module {
     path: PathBuf,
     package: usize,
@@ -114,26 +65,14 @@ impl Module {
 }
 
 pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
-    let files: BTreeSet<PathBuf> = workspace
-        .packages
-        .iter()
-        .flat_map(|p| p.files.iter().cloned())
-        .collect();
-    let ids: HashMap<PathBuf, usize> = files
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, p)| (p, i))
-        .collect();
+    let resolver = Resolver::new(workspace);
 
-    let mut modules = Vec::with_capacity(files.len());
-    for path in &files {
+    let mut modules = Vec::new();
+    for path in resolver.files() {
         let facts = parse_file(path)?;
-        let package = workspace
-            .package_of(path)
-            .expect("files come from packages");
+        let package = resolver.package_of(path).expect("files come from packages");
         modules.push(Module {
-            path: path.clone(),
+            path: path.to_path_buf(),
             package,
             facts,
             targets: HashMap::new(),
@@ -150,12 +89,7 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
             .collect();
         module.targets = specifiers
             .into_iter()
-            .map(|s| {
-                (
-                    s.to_string(),
-                    resolve(workspace, &files, &ids, &module.path, s),
-                )
-            })
+            .map(|s| (s.to_string(), resolver.resolve(&module.path, s)))
             .collect();
         module.type_targets = module
             .facts
@@ -164,14 +98,14 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
             .map(|r| match package_name(&r.specifier) {
                 // `types="node"` names `@types/node`, not the npm package `node`.
                 "node" => Target::Builtin,
-                _ => resolve(workspace, &files, &ids, &module.path, &r.specifier),
+                _ => resolver.resolve(&module.path, &r.specifier),
             })
             .collect();
         module.url_targets = module
             .facts
             .urls
             .iter()
-            .filter_map(|url| resolve_url(workspace, &files, &ids, &module.path, url))
+            .filter_map(|url| resolver.resolve_url(&module.path, url))
             .collect();
     }
 
@@ -179,13 +113,13 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
         .packages
         .iter()
         .flat_map(|p| &p.run_entries)
-        .filter_map(|p| ids.get(p).copied())
+        .filter_map(|p| resolver.id(p))
         .collect();
     let roots = workspace
         .packages
         .iter()
         .flat_map(Package::public_entries)
-        .filter_map(|p| ids.get(&p).copied())
+        .filter_map(|p| resolver.id(&p))
         .chain(run_entries.iter().copied());
     let reachable = reachable(&modules, roots);
 
@@ -254,7 +188,7 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
         }
     }
 
-    dependencies(workspace, &modules, &reachable, &mut report);
+    dependencies(workspace, &resolver, &modules, &reachable, &mut report);
 
     report.unused_files.sort();
     report.unused_exports.sort();
@@ -267,151 +201,6 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     report.unresolved_imports.sort();
     report.unresolved_imports.dedup();
     Ok(report)
-}
-
-fn resolve(
-    workspace: &Workspace,
-    files: &BTreeSet<PathBuf>,
-    ids: &HashMap<PathBuf, usize>,
-    from: &Path,
-    specifier: &str,
-) -> Target {
-    if let Some(target) = resolve_alias(workspace, files, ids, from, specifier) {
-        return target;
-    }
-    let specifier = without_query(specifier);
-    if specifier.starts_with("node:") {
-        return Target::Builtin;
-    }
-    if specifier.starts_with('.') || specifier.starts_with('/') {
-        let base = normalize(&from.parent().unwrap_or(Path::new("")).join(specifier));
-        return match resolve_file(&base, files) {
-            Some(path) => Target::Module(ids[&path]),
-            None if is_asset(&base) => Target::Asset,
-            None => Target::Unresolved,
-        };
-    }
-    if specifier.starts_with('#') {
-        return resolve_subpath_import(workspace, files, ids, from, specifier);
-    }
-    if !is_bare(specifier) {
-        return Target::External;
-    }
-    let name = package_name(specifier);
-    let (module, unresolved) = match workspace.package(name) {
-        Some(package) => {
-            let targets = package.targets(&format!(".{}", &specifier[name.len()..]));
-            let module = package.find_module(&targets, files);
-            let unresolved = module.is_none() && !package.has_file(&targets);
-            (module, unresolved)
-        }
-        None => (None, false),
-    };
-    Target::Package {
-        name: name.to_string(),
-        module: module.map(|p| ids[&p]),
-        unresolved,
-    }
-}
-
-/// Drops the query and fragment. A leading `#` marks a subpath import or an
-/// alias, not a fragment.
-fn without_query(specifier: &str) -> &str {
-    let end = specifier
-        .char_indices()
-        .skip(1)
-        .find(|(_, c)| matches!(c, '?' | '#'))
-        .map_or(specifier.len(), |(i, _)| i);
-    &specifier[..end]
-}
-
-/// Resolves a specifier through the `paths` of the importing package's tsconfig
-/// files. Which config covers a module is unknown, so each is tried in turn.
-fn resolve_alias(
-    workspace: &Workspace,
-    files: &BTreeSet<PathBuf>,
-    ids: &HashMap<PathBuf, usize>,
-    from: &Path,
-    specifier: &str,
-) -> Option<Target> {
-    if specifier.starts_with('.') {
-        return None;
-    }
-    let specifier = without_query(specifier);
-    let package = &workspace.packages[workspace.package_of(from)?];
-    let target = package
-        .paths
-        .iter()
-        .flat_map(|paths| paths.candidates(specifier))
-        // An alias into `node_modules` only picks a dependency's types.
-        .filter(|path| !path.components().any(|c| c.as_os_str() == "node_modules"))
-        .find_map(|path| match workspace.module_at(&path, files) {
-            Some(module) => Some(Target::Module(ids[&module])),
-            None => path.is_file().then_some(Target::Asset),
-        })?;
-    let name = package_name(specifier);
-    if package.declared.contains(name) {
-        // The alias only redirects type checking; at run time the import still
-        // loads the declared package.
-        return Some(Target::Package {
-            name: name.to_string(),
-            module: target.module(),
-            unresolved: false,
-        });
-    }
-    Some(target)
-}
-
-/// A file that exists but isn't a module of the workspace. A directory with a
-/// manifest counts for relative paths only: every package has one at its root,
-/// which says nothing about whether the package can be imported.
-fn is_asset(base: &Path) -> bool {
-    names_file(base) || base.join("package.json").is_file()
-}
-
-/// The module a relative URL names, if any. A URL of a directory means the
-/// directory itself, not its index module.
-fn resolve_url(
-    workspace: &Workspace,
-    files: &BTreeSet<PathBuf>,
-    ids: &HashMap<PathBuf, usize>,
-    from: &Path,
-    url: &str,
-) -> Option<usize> {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    if from.parent()?.join(path).is_dir() {
-        return None;
-    }
-    resolve(workspace, files, ids, from, url).module()
-}
-
-/// `#name`, through the `imports` of the package `from` is in.
-fn resolve_subpath_import(
-    workspace: &Workspace,
-    files: &BTreeSet<PathBuf>,
-    ids: &HashMap<PathBuf, usize>,
-    from: &Path,
-    specifier: &str,
-) -> Target {
-    let Some(package) = workspace.package_of(from).map(|p| &workspace.packages[p]) else {
-        return Target::Unresolved;
-    };
-    let (paths, specifiers): (Vec<String>, Vec<String>) = package
-        .imports
-        .targets(specifier)
-        .into_iter()
-        .partition(|t| t.starts_with('.'));
-    let own = match package.find_module(&paths, files) {
-        Some(path) => Target::Module(ids[&path]),
-        None if package.has_file(&paths) => Target::Asset,
-        None => Target::Unresolved,
-    };
-    let others = specifiers
-        .iter()
-        // A target can't be another subpath import.
-        .filter(|s| !s.starts_with('#'))
-        .map(|s| resolve(workspace, files, ids, from, s));
-    Target::Conditional(std::iter::once(own).chain(others).collect())
 }
 
 fn reachable(modules: &[Module], roots: impl Iterator<Item = usize>) -> HashSet<usize> {
@@ -498,6 +287,7 @@ impl Marker<'_> {
 
 fn dependencies(
     workspace: &Workspace,
+    resolver: &Resolver<'_>,
     modules: &[Module],
     reachable: &HashSet<usize>,
     report: &mut Report,
@@ -571,8 +361,7 @@ fn dependencies(
         }
     }
     for ((path, name), line) in unlisted {
-        let package =
-            &workspace.packages[workspace.package_of(&path).expect("module in a package")];
+        let package = &workspace.packages[resolver.package_of(&path).expect("module in a package")];
         if !package.ignore_dependencies.contains(&name) {
             report
                 .unlisted_dependencies

@@ -96,22 +96,6 @@ impl Workspace {
         Ok(Self { root, packages })
     }
 
-    pub fn package(&self, name: &str) -> Option<&Package> {
-        self.packages.iter().find(|p| p.name == name)
-    }
-
-    /// The innermost package holding `file`.
-    pub fn package_of(&self, file: &Path) -> Option<usize> {
-        file.ancestors()
-            .find_map(|dir| self.packages.iter().position(|p| p.dir == dir))
-    }
-
-    /// The module at an absolute path, which may lie in compiled output.
-    pub fn module_at(&self, path: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-        let package = &self.packages[self.package_of(path)?];
-        source_for_output(&package.dir, path.to_str()?, &package.outputs, files)
-    }
-
     /// Declared dependencies whose commands are unknown, as they aren't installed.
     pub fn missing_dependencies(&self) -> BTreeSet<&str> {
         self.packages
@@ -123,7 +107,7 @@ impl Workspace {
                     .filter(|dep| installed_manifest(&self.root, &package.dir, dep).is_none())
             })
             .map(String::as_str)
-            .filter(|dep| self.package(dep).is_none())
+            .filter(|dep| self.packages.iter().all(|p| p.name != *dep))
             .collect()
     }
 
