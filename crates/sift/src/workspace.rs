@@ -174,20 +174,68 @@ impl Package {
         let exported = self
             .exports
             .iter()
-            .flat_map(Subpaths::keys)
-            .filter_map(|subpath| self.entry_for(subpath, files));
+            .flat_map(|exports| {
+                let matched = self
+                    .files
+                    .iter()
+                    .flat_map(|f| self.names_of(f))
+                    .flat_map(|name| exports.subpaths_naming(&name));
+                exports.keys().map(str::to_string).chain(matched)
+            })
+            .filter_map(|subpath| self.entry_for(&subpath, files));
         main.into_iter().chain(exported).collect()
+    }
+
+    /// The paths a manifest may name a source file by, relative to the
+    /// package: its own and its compiled output's, with any extension
+    /// `resolve_file` maps back to it.
+    fn names_of(&self, file: &Path) -> BTreeSet<String> {
+        let compiled = self
+            .outputs
+            .iter()
+            .filter_map(|o| Some(o.out_dir.join(file.strip_prefix(&o.root_dir).ok()?)));
+        let mut names = BTreeSet::new();
+        for path in std::iter::once(file.to_path_buf()).chain(compiled) {
+            let Some(name) = path.strip_prefix(&self.dir).ok().and_then(Path::to_str) else {
+                continue;
+            };
+            let name = name.replace(std::path::MAIN_SEPARATOR, "/");
+            let stem = [".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .find_map(|ext| name.strip_suffix(ext))
+                .or_else(|| name.rsplit_once('.').map(|(stem, _)| stem))
+                .unwrap_or(&name);
+            for ext in [
+                "", ".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".d.mts", ".d.cts",
+            ] {
+                names.insert(format!("{stem}{ext}"));
+            }
+            if let Some(directory) = stem.strip_suffix("/index") {
+                names.insert(directory.to_string());
+            }
+            names.insert(name);
+        }
+        names
     }
 
     /// The module behind `import "<name>/<subpath>"`.
     pub fn entry_for(&self, subpath: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-        let mut targets = self.exports.as_ref().map_or_default(|e| e.targets(subpath));
-        if subpath == "." {
-            targets.extend(self.main.clone());
-        } else {
-            targets.push(subpath.to_string());
+        self.find_module(&self.targets(subpath), files)
+    }
+
+    /// The paths `import "<name>/<subpath>"` can stand for.
+    fn targets(&self, subpath: &str) -> Vec<String> {
+        match &self.exports {
+            Some(exports) => {
+                let mut targets = exports.targets(subpath);
+                if subpath == "." && !targets.is_empty() {
+                    targets.extend(self.main.clone());
+                }
+                targets
+            }
+            None if subpath == "." => self.main.iter().cloned().chain([".".to_string()]).collect(),
+            None => vec![subpath.to_string()],
         }
-        self.find_module(&targets, files)
     }
 
     /// The first module among `targets`, preferring one with code over a

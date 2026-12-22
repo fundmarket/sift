@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 /// Conditions tried before any other.
 const PREFERRED_CONDITIONS: &[&str] = &["types", "import", "default", "require"];
 
-/// The `exports` field of a manifest: subpath → target.
+/// The `exports` field of a manifest: subpath, or pattern with a `*`, → target.
 #[derive(Debug, Default)]
 pub struct Subpaths {
     targets: BTreeMap<String, Value>,
@@ -29,15 +29,59 @@ impl Subpaths {
     }
 
     /// What `subpath` can stand for, most preferred first; empty when nothing
-    /// matches it.
+    /// matches it or a `null` target excludes it.
     pub fn targets(&self, subpath: &str) -> Vec<String> {
+        if let Some(target) = self.targets.get(subpath)
+            && !subpath.contains('*')
+        {
+            return leaves(target).into_iter().map(str::to_string).collect();
+        }
         self.targets
-            .get(subpath)
-            .map_or_default(leaves)
-            .into_iter()
-            .map(str::to_string)
+            .iter()
+            .filter_map(|(key, target)| Some((key, target, star_in_key(key, subpath)?)))
+            .max_by_key(|(key, ..)| (key.find('*'), key.len()))
+            .map_or_default(|(_, target, star)| {
+                leaves(target)
+                    .into_iter()
+                    .map(|t| t.replace('*', star))
+                    .collect()
+            })
+    }
+
+    /// Subpaths a pattern may give to `path`, which is relative to the package.
+    /// A more specific key can still map them elsewhere.
+    pub fn subpaths_naming(&self, path: &str) -> Vec<String> {
+        self.targets
+            .iter()
+            .filter(|(key, _)| key.contains('*'))
+            .flat_map(|(key, target)| {
+                leaves(target)
+                    .into_iter()
+                    .filter_map(|t| star_in_target(t.strip_prefix("./").unwrap_or(t), path))
+                    .map(|star| key.replace('*', star))
+            })
             .collect()
     }
+}
+
+/// What the `*` in `key` stands for in `subpath`. It may span `/` but not be
+/// empty.
+fn star_in_key<'a>(key: &str, subpath: &'a str) -> Option<&'a str> {
+    let (before, after) = key.split_once('*')?;
+    subpath
+        .strip_prefix(before)?
+        .strip_suffix(after)
+        .filter(|star| !star.is_empty())
+}
+
+/// What every `*` in `target` stands for in `path`. `*.ts` doesn't stand for
+/// the declaration files `*.d.ts`.
+fn star_in_target<'a>(target: &str, path: &'a str) -> Option<&'a str> {
+    let start = target.find('*')?;
+    let count = target.matches('*').count();
+    let len = path.len().checked_sub(target.len() - count)? / count;
+    let star = path.get(start..start + len)?;
+    (len > 0 && !star.ends_with(".d") && target.replace('*', star) == path).then_some(star)
 }
 
 /// Every string in a target, under any condition: which conditions apply
@@ -118,6 +162,91 @@ mod tests {
             leaves(&target),
             ["./i.d.ts", "./i.js", "./j.js", "./r.cjs", "./browser.js"]
         );
+    }
+
+    #[test]
+    fn stars() {
+        assert_eq!(star_in_key("./*", "./a/b"), Some("a/b"));
+        assert_eq!(star_in_key("./*.js", "./a.js"), Some("a"));
+        assert_eq!(star_in_key("./a*a", "./a"), None);
+        assert_eq!(star_in_key("./a/*", "./a/"), None);
+        assert_eq!(star_in_target("dist/*.js", "dist/a/b.js"), Some("a/b"));
+        assert_eq!(star_in_target("dist/*/*.js", "dist/ab/ab.js"), Some("ab"));
+        assert_eq!(star_in_target("dist/*/*.js", "dist/ab/cd.js"), None);
+        assert_eq!(star_in_target("dist/*.js", "dist/æ.js"), Some("æ"));
+        assert_eq!(star_in_target("src/*.ts", "src/a.d.ts"), None);
+        assert_eq!(star_in_target("dist/x", "dist/x"), None);
+    }
+
+    #[test]
+    fn most_specific_pattern_wins() {
+        let subpaths = Subpaths::from_exports(Some(&json!({
+            "./*": "./any/*.js",
+            "./*.css": "./css/*.css",
+            "./features/*": "./features/*.js",
+            "./features/internal/*": null,
+            "./features/internal/open": "./open.js",
+        })))
+        .unwrap();
+        for (subpath, target) in [
+            ("./x", &["./any/x.js"][..]),
+            ("./x.css", &["./css/x.css"]),
+            ("./features/x/y", &["./features/x/y.js"]),
+            ("./features/internal/x", &[]),
+            ("./features/internal/open", &["./open.js"]),
+            (".", &[]),
+        ] {
+            assert_eq!(subpaths.targets(subpath), target, "{subpath}");
+        }
+    }
+
+    #[test]
+    fn pattern_targets_are_public() {
+        for target in [
+            r#""./dist/*.js""#,
+            r#""./dist/*""#,
+            r#""./src/*.ts""#,
+            r#""./src/*""#,
+            r#"{ "types": "./dist/*.d.ts", "import": "./dist/*.js" }"#,
+        ] {
+            let report = report(
+                &format!(
+                    r#"{{ "name": "a", "exports": {{ "./*": {target}, "./internal/*": null }} }}"#
+                ),
+                "import { x } from \"a/foo\";\nimport { y } from \"a/nested/bar\";\nx;\ny;\n",
+                &[
+                    ("packages/a/src/foo.ts", "export const x = 1;\n"),
+                    ("packages/a/src/nested/bar.ts", "export const y = 1;\n"),
+                    ("packages/a/src/unimported.ts", "export const z = 1;\n"),
+                    ("packages/a/src/internal/secret.ts", "export const s = 1;\n"),
+                ],
+            );
+            assert_eq!(unused_files(&report), ["secret.ts"], "{target}");
+            assert_eq!(names(&report.unused_exports), ["z"], "{target}");
+        }
+    }
+
+    #[test]
+    fn pattern_with_a_directory_per_subpath() {
+        let report = report(
+            r#"{ "name": "a", "exports": { "./*": "./dist/*/index.js" } }"#,
+            "",
+            &[
+                ("packages/a/src/foo/index.ts", ""),
+                ("packages/a/src/foo/helper.ts", ""),
+            ],
+        );
+        assert_eq!(unused_files(&report), ["helper.ts"]);
+    }
+
+    #[test]
+    fn excluded_subpath_is_not_linked() {
+        let report = report(
+            r#"{ "name": "a", "exports": { "./*": "./dist/*.js", "./src/internal/*": null } }"#,
+            "import { s } from \"a/src/internal/secret\";\ns;\n",
+            &[("packages/a/src/internal/secret.ts", "export const s = 1;\n")],
+        );
+        assert_eq!(names(&report.unused_exports), ["s"]);
     }
 
     #[test]
