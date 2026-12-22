@@ -1,4 +1,4 @@
-use crate::workspace::is_bare;
+use crate::specifier::is_bare;
 use anyhow::Context;
 use anyhow::bail;
 use oxc_allocator::Allocator;

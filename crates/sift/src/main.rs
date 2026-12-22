@@ -12,6 +12,8 @@ mod config;
 mod fixture;
 mod members;
 mod parse;
+mod resolve;
+mod specifier;
 mod subpaths;
 mod tsconfig;
 mod workspace;

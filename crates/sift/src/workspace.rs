@@ -1,15 +1,21 @@
 use crate::config::Config;
 use crate::config::PackageConfig;
 use crate::members::package_dirs;
+use crate::resolve::Output;
+use crate::resolve::candidates;
+use crate::resolve::names_file;
+use crate::resolve::normalize;
+use crate::resolve::resolve_file;
+use crate::resolve::source_for_output;
+use crate::specifier::is_bare;
+use crate::specifier::package_name;
 use crate::subpaths::Subpaths;
 use crate::tsconfig;
-use crate::tsconfig::Output;
 use crate::tsconfig::Paths;
 use anyhow::Context;
 use anyhow::bail;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -274,11 +280,7 @@ impl Package {
         targets
             .iter()
             .flat_map(|t| candidates(&self.dir, t, &self.outputs))
-            .flat_map(|path| {
-                let json = [path.with_added_extension("json"), path.join("index.json")];
-                file_candidates(&path).into_iter().chain(json)
-            })
-            .any(|path| path.is_file())
+            .any(|path| names_file(&path))
     }
 }
 
@@ -288,66 +290,6 @@ fn dependency_names(manifest: &Value, sections: &[&str]) -> BTreeSet<String> {
         .filter_map(|section| manifest.get(*section).and_then(Value::as_object))
         .flat_map(|deps| deps.keys().cloned())
         .collect()
-}
-
-/// The source behind a path in a manifest or `index.html`, which often names the
-/// compiled output (`dist/x.js`) rather than the source (`src/x.ts`).
-fn source_for_output(
-    dir: &Path,
-    path: &str,
-    outputs: &[Output],
-    files: &BTreeSet<PathBuf>,
-) -> Option<PathBuf> {
-    candidates(dir, path, outputs)
-        .iter()
-        .find_map(|candidate| resolve_file(candidate, files))
-}
-
-/// `path` itself and where its sources would be if it is compiled output.
-fn candidates(dir: &Path, path: &str, outputs: &[Output]) -> Vec<PathBuf> {
-    let path = normalize(&dir.join(path));
-    let sources: Vec<PathBuf> = outputs.iter().filter_map(|o| o.source_of(&path)).collect();
-    std::iter::once(path).chain(sources).collect()
-}
-
-/// A file path as written in an import or an entry, with TypeScript's
-/// extension substitution (`./x.js` for `./x.ts`) and index lookup.
-pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-    file_candidates(base)
-        .into_iter()
-        .find(|c| files.contains(c))
-}
-
-fn file_candidates(base: &Path) -> Vec<PathBuf> {
-    let base_str = base.to_string_lossy();
-    let mut candidates = Vec::new();
-    for (js, ts) in [
-        (".js", &[".ts", ".tsx"][..]),
-        (".jsx", &[".tsx"]),
-        (".mjs", &[".mts"]),
-        (".cjs", &[".cts"]),
-    ] {
-        if let Some(stem) = base_str.strip_suffix(js) {
-            candidates.extend(ts.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))));
-        }
-    }
-    candidates.push(base.to_path_buf());
-    for (declaration, ts) in [
-        (".d.ts", &[".ts", ".tsx"][..]),
-        (".d.mts", &[".mts"]),
-        (".d.cts", &[".cts"]),
-    ] {
-        if let Some(stem) = base_str.strip_suffix(declaration) {
-            candidates.extend(ts.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))));
-        }
-    }
-    for ext in [".ts", ".tsx", ".d.ts", ".js", ".jsx"] {
-        candidates.push(PathBuf::from(format!("{base_str}{ext}")));
-    }
-    for index in ["index.ts", "index.tsx", "index.js"] {
-        candidates.push(base.join(index));
-    }
-    candidates
 }
 
 /// The files `bin` names, either one or an object of command name → path.
@@ -521,60 +463,10 @@ pub fn read_json(path: &Path) -> anyhow::Result<Value> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Lexically resolves `.` and `..`; does not follow symlinks.
-pub fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-pub fn is_bare(specifier: &str) -> bool {
-    !specifier.starts_with('.') && !specifier.starts_with('/') && !specifier.contains(':')
-}
-
-/// `@scope/name/sub` → `@scope/name`, `name/sub` → `name`.
-pub fn package_name(specifier: &str) -> &str {
-    let mut parts = specifier.splitn(3, '/');
-    let first = parts.next().unwrap_or_default();
-    let end = if first.starts_with('@') {
-        parts
-            .next()
-            .map_or(first.len(), |second| first.len() + 1 + second.len())
-    } else {
-        first.len()
-    };
-    &specifier[..end]
-}
-
-/// `luxon` → `@types/luxon`, `@koa/router` → `@types/koa__router`.
-pub fn types_package(name: &str) -> String {
-    match name.strip_prefix('@') {
-        Some(scoped) => format!("@types/{}", scoped.replace('/', "__")),
-        None => format!("@types/{name}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::write_files;
-
-    #[test]
-    fn package_names() {
-        assert_eq!(package_name("luxon"), "luxon");
-        assert_eq!(package_name("vite/client"), "vite");
-        assert_eq!(package_name("@sentry/node"), "@sentry/node");
-        assert_eq!(package_name("@fundmarket/trpc/admin"), "@fundmarket/trpc");
-        assert_eq!(types_package("@koa/router"), "@types/koa__router");
-    }
 
     #[test]
     fn bin_targets_are_run_entries() {

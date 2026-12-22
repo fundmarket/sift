@@ -636,6 +636,7 @@ fn imports_of_existing_files_are_resolved() {
         (r#"{ "name": "a" }"#, "a/package.json"),
         (r#"{ "name": "a" }"#, "a/dist/generated.js"),
         (r#"{ "name": "a" }"#, "a/dist/generated"),
+        (r#"{ "name": "a" }"#, "a/native"),
         (r#"{ "name": "a", "main": "dist/generated" }"#, "a"),
         (r#"{ "name": "a", "main": "styles.css" }"#, "a"),
         (r#"{ "name": "a", "style": "styles.css" }"#, "a"),
@@ -661,12 +662,44 @@ fn imports_of_existing_files_are_resolved() {
             &[
                 ("packages/a/styles.css", ""),
                 ("packages/a/data.json", "{}"),
+                ("packages/a/native.node", ""),
                 ("packages/a/types.d.ts", ""),
                 ("packages/a/dist/generated.js", ""),
                 ("packages/a/src/nested/source.css", ""),
             ],
         );
         assert_eq!(report, Report::default(), "{a} {specifier}");
+    }
+}
+
+#[test]
+fn relative_imports_of_existing_files_are_resolved() {
+    for specifier in [
+        "../styles.css",
+        "../data",
+        "../native",
+        "../dist/generated.js",
+        "../dist/generated",
+        "../dist",
+        "../sub",
+    ] {
+        let report = report(
+            r#"{ "name": "a", "main": "src/index.ts" }"#,
+            "import \"a\";\n",
+            &[
+                (
+                    "packages/a/src/index.ts",
+                    &format!("import \"{specifier}\";\n"),
+                ),
+                ("packages/a/styles.css", ""),
+                ("packages/a/data.json", "{}"),
+                ("packages/a/native.node", ""),
+                ("packages/a/dist/generated.js", ""),
+                ("packages/a/dist/index.js", ""),
+                ("packages/a/sub/package.json", "{}"),
+            ],
+        );
+        assert_eq!(report, Report::default(), "{specifier}");
     }
 }
 

@@ -1,13 +1,14 @@
 use crate::parse::Binding;
 use crate::parse::ModuleFacts;
 use crate::parse::parse_file;
+use crate::resolve::names_file;
+use crate::resolve::normalize;
+use crate::resolve::resolve_file;
+use crate::specifier::is_bare;
+use crate::specifier::package_name;
+use crate::specifier::types_package;
 use crate::workspace::Workspace;
-use crate::workspace::is_bare;
 use crate::workspace::is_declaration;
-use crate::workspace::normalize;
-use crate::workspace::package_name;
-use crate::workspace::resolve_file;
-use crate::workspace::types_package;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -359,16 +360,11 @@ fn resolve_alias(
     Some(target)
 }
 
-/// A file that exists but isn't a module of the workspace, including those
-/// `require` finds without an extension or through a directory.
+/// A file that exists but isn't a module of the workspace. A directory with a
+/// manifest counts for relative paths only: every package has one at its root,
+/// which says nothing about whether the package can be imported.
 fn is_asset(base: &Path) -> bool {
-    base.is_file()
-        || ["json", "node"]
-            .iter()
-            .any(|ext| PathBuf::from(format!("{}.{ext}", base.display())).is_file())
-        || ["package.json", "index.json"]
-            .iter()
-            .any(|index| base.join(index).is_file())
+    names_file(base) || base.join("package.json").is_file()
 }
 
 /// The module a relative URL names, if any. A URL of a directory means the

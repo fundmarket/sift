@@ -1,6 +1,7 @@
-use crate::workspace::normalize;
-use crate::workspace::package_name;
-use crate::workspace::types_package;
+use crate::resolve::Output;
+use crate::resolve::normalize;
+use crate::specifier::package_name;
+use crate::specifier::types_package;
 use anyhow::Context;
 use anyhow::bail;
 use jsonc_parser::ParseOptions;
@@ -20,22 +21,6 @@ pub struct TsConfigs {
     pub paths: Vec<Paths>,
     /// Packages named by `compilerOptions.types` and `extends`.
     pub packages: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Output {
-    pub out_dir: PathBuf,
-    pub root_dir: PathBuf,
-}
-
-impl Output {
-    /// `<out_dir>/x.js` → `<root_dir>/x.js`; extension substitution is left to
-    /// module resolution.
-    pub fn source_of(&self, path: &Path) -> Option<PathBuf> {
-        path.strip_prefix(&self.out_dir)
-            .ok()
-            .map(|rest| self.root_dir.join(rest))
-    }
 }
 
 /// `compilerOptions.paths`: specifier patterns with at most one `*`, each with
