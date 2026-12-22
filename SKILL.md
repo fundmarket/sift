@@ -12,7 +12,7 @@ description: Use the `sift` CLI to find unused files, unused exports, unused or 
 ```bash
 sift                      # in the workspace root
 sift --root path/to/repo  # elsewhere
-sift --config other.toml  # defaults to <root>/sift.toml
+sift --config other.toml  # must exist; defaults to <root>/sift.toml, if there is one
 ```
 
 The root `package.json` must have a `workspaces` array (`packages/*` style globs or plain paths). Exit codes: `0` no findings, `1` findings, `2` error (message on stderr). Output is plain text, one section per kind, each line `path:line  name` relative to the root:

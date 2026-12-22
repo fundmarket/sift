@@ -30,7 +30,7 @@ struct Args {
     /// Workspace root, holding the root `package.json`.
     #[arg(long, default_value = ".")]
     root: PathBuf,
-    /// Defaults to `sift.toml` in the workspace root.
+    /// Defaults to `sift.toml` in the workspace root, if there is one.
     #[arg(long)]
     config: Option<PathBuf>,
 }
@@ -47,11 +47,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> anyhow::Result<bool> {
-    let config_path = args
-        .config
-        .clone()
-        .unwrap_or_else(|| args.root.join("sift.toml"));
-    let config = Config::load(&config_path)?;
+    let config = match &args.config {
+        Some(path) => Config::load(path)?,
+        None => Config::load_if_present(&args.root.join("sift.toml"))?,
+    };
     let workspace = Workspace::load(&args.root, &config)?;
     let report = analyze(&workspace)?;
 

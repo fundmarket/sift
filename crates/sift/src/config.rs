@@ -24,12 +24,49 @@ pub struct PackageConfig {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
+    /// The config at `path`, or the default one if there is no such file.
+    pub fn load_if_present(path: &Path) -> anyhow::Result<Self> {
         if !path.is_file() {
             return Ok(Self::default());
         }
+        Self::load(path)
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_implicit_config_may_be_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.toml");
+
+        assert!(
+            Config::load_if_present(&missing)
+                .unwrap()
+                .packages
+                .is_empty()
+        );
+        let error = Config::load(&missing).unwrap_err().to_string();
+        assert!(error.contains("nope.toml"), "{error}");
+        assert!(Config::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn both_loaders_read_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sift.toml");
+        std::fs::write(&path, "[package.app]\nentries = [\"src/main.ts\"]\n").unwrap();
+
+        for config in [Config::load(&path), Config::load_if_present(&path)] {
+            assert_eq!(config.unwrap().packages["app"].entries, ["src/main.ts"]);
+        }
     }
 }
