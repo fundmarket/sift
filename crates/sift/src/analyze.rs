@@ -493,7 +493,7 @@ fn dependencies(
                 Some(Target::Package { name, .. }) => {
                     used[module.package].insert(name.clone());
                     used[module.package].insert(types_package(name));
-                    if name != &package.name && !package.declared.contains(name) {
+                    if name != &package.name && !package.allowed.contains(name) {
                         unlisted
                             .entry((module.path.clone(), name.clone()))
                             .or_insert(r.line);
@@ -508,7 +508,7 @@ fn dependencies(
         for (r, target) in module.facts.type_requests.iter().zip(&module.type_targets) {
             let name = package_name(&r.specifier);
             let types = types_package(name);
-            let is_declared = package.declared.contains(name) || package.declared.contains(&types);
+            let is_declared = package.allowed.contains(name) || package.allowed.contains(&types);
             match target {
                 Target::Package { .. } if name != package.name && !is_declared => {
                     unlisted
@@ -878,6 +878,40 @@ export type T = import("typedep").T;
         assert_eq!(
             names(&report.unresolved_imports),
             ["main.ts:./gone.d.ts", "main.ts:./gone.js"]
+        );
+    }
+
+    #[test]
+    fn peer_and_optional_dependencies_are_listed_but_never_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            &[
+                ("package.json", r#"{ "workspaces": ["lib"] }"#),
+                (
+                    "lib/package.json",
+                    r#"{
+                "name": "lib", "main": "index.ts",
+                "peerDependencies": { "react": "19", "idle-peer": "1", "idle-both": "1" },
+                "optionalDependencies": { "fsevents": "2", "idle-optional": "1" },
+                "devDependencies": { "idle-both": "1" }
+            }"#,
+                ),
+                (
+                    "lib/index.ts",
+                    "import \"react\";\nimport \"fsevents\";\nimport \"zod\";\n",
+                ),
+            ],
+        );
+
+        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let report = analyze(&workspace).unwrap();
+
+        assert_eq!(names(&report.unlisted_dependencies), ["index.ts:zod"]);
+        assert_eq!(
+            names(&report.unused_dependencies),
+            ["package.json:idle-both"]
         );
     }
 }

@@ -30,6 +30,9 @@ pub struct Package {
     pub manifest: PathBuf,
     /// `dependencies` and `devDependencies`.
     pub declared: BTreeSet<String>,
+    /// `declared` plus `peerDependencies` and `optionalDependencies`, which may
+    /// be imported but need not be.
+    pub allowed: BTreeSet<String>,
     /// Modules other packages import this package through, by subpath (`"."`, `"./admin"`).
     pub public_entries: BTreeMap<String, PathBuf>,
     /// Modules run directly (scripts, `index.html`, tests, tool configs), whose
@@ -116,11 +119,10 @@ impl Package {
             .to_string();
         let package_config = config.packages.get(&name).cloned().unwrap_or_default();
 
-        let declared: BTreeSet<String> = ["dependencies", "devDependencies"]
-            .iter()
-            .filter_map(|key| manifest.get(*key).and_then(Value::as_object))
-            .flat_map(|deps| deps.keys().cloned())
-            .collect();
+        let declared = dependency_names(&manifest, &["dependencies", "devDependencies"]);
+        let mut allowed =
+            dependency_names(&manifest, &["peerDependencies", "optionalDependencies"]);
+        allowed.extend(declared.iter().cloned());
 
         let tsconfigs = tsconfig::load(dir)?;
         let outputs = tsconfigs.outputs;
@@ -150,6 +152,7 @@ impl Package {
             dir: dir.to_path_buf(),
             manifest: manifest_path,
             declared,
+            allowed,
             public_entries,
             run_entries,
             files,
@@ -168,6 +171,14 @@ impl Package {
         let rest = subpath.strip_prefix("./")?;
         source_for_output(&self.dir, rest, &self.outputs, files)
     }
+}
+
+fn dependency_names(manifest: &Value, sections: &[&str]) -> BTreeSet<String> {
+    sections
+        .iter()
+        .filter_map(|section| manifest.get(*section).and_then(Value::as_object))
+        .flat_map(|deps| deps.keys().cloned())
+        .collect()
 }
 
 fn public_entries(

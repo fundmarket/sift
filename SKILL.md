@@ -20,7 +20,7 @@ The root `package.json` must have a `workspaces` array (`packages/*` style globs
 - **Unused files** — source files no entry point reaches
 - **Unused exports** — exports no reachable module imports and their own module doesn't reference
 - **Unused dependencies** — `dependencies`/`devDependencies` no reachable module of that package names
-- **Unlisted dependencies** — packages imported but not declared in the importing package's manifest
+- **Unlisted dependencies** — packages imported but not declared in the importing package's manifest (`peerDependencies` and `optionalDependencies` count as declared, and are never reported as unused)
 - **Unresolved imports** — relative or workspace imports that resolve to no file
 
 A module is reached through `import`/`export … from`, `import()`, `require("x")` with a literal argument (unless `require` is a local binding, such as a `createRequire` result), `import x = require("x")`, `import("x").T` in types, `/// <reference types|path="x" />` at the top of a file, and `new URL("./x", import.meta.url)`. All but the first count every export of the target as used. A `new URL` target that doesn't exist is not reported, and a declared `@types/x` satisfies `import("x").T` and `/// <reference types="x" />` without `x`.
