@@ -42,6 +42,8 @@ Hidden files, and files in hidden directories such as `.storybook`, are never en
 
 Dependencies count as used when imported in any of those ways, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import` (also as `url(…)`), `@plugin` or `@config`.
 
+When `exports` or `imports` gives a subpath several conditions or fallbacks, every file they name is reached and an import of a name counts as using it in each of them, since the condition that applies depends on the tool loading the package. The same goes for `main`, `module` and `browser` when another package imports one without `exports`. A `.d.ts` file named beside a module with code is taken to describe it.
+
 Imports matching `paths` in one of the package's `tsconfig*.json` files (including inherited `paths`) resolve to the aliased file. When no target exists, the import is taken for a package.
 
 Node.js builtins must be imported with the `node:` prefix (`node:fs`). A bare `fs` or `events` is taken for an npm package of that name, so it's reported as an unlisted dependency unless declared; fix it by adding the prefix. Only `node:` imports count as using `@types/node`. Other URL-like imports (`virtual:`, `data:`, `https:`) are ignored.

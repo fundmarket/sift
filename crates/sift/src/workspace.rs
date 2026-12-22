@@ -204,7 +204,7 @@ impl Package {
 
     /// Modules other packages import this package through.
     pub fn public_entries(&self) -> BTreeSet<PathBuf> {
-        let main = self.find_module(self.main.as_slice(), &self.files);
+        let main = self.find_modules(self.main.as_slice(), &self.files);
         let exported = self
             .exports
             .iter()
@@ -216,7 +216,9 @@ impl Package {
                     .flat_map(|name| exports.subpaths_naming(&name));
                 exports.keys().map(str::to_string).chain(matched)
             })
-            .filter_map(|subpath| self.find_module(&self.targets(&subpath), &self.files));
+            .flat_map(|subpath| {
+                self.find_modules(&self.targets(&subpath, &self.files), &self.files)
+            });
         main.into_iter().chain(exported).collect()
     }
 
@@ -253,7 +255,7 @@ impl Package {
     }
 
     /// The paths `import "<name>/<subpath>"` can stand for.
-    pub fn targets(&self, subpath: &str) -> Vec<String> {
+    pub fn targets(&self, subpath: &str, files: &BTreeSet<PathBuf>) -> Vec<String> {
         match &self.exports {
             Some(exports) => {
                 let mut targets = exports.targets(subpath);
@@ -262,13 +264,17 @@ impl Package {
                 }
                 targets
             }
-            None if subpath == "." => self
-                .main
-                .iter()
-                .chain(&self.main_alternatives)
-                .cloned()
-                .chain([".".to_string()])
-                .collect(),
+            None if subpath == "." => {
+                let main = self.find_modules(self.main.as_slice(), files);
+                // The index is only loaded when `main` doesn't name a module.
+                let index = main.iter().all(|m| is_declaration(m));
+                self.main
+                    .iter()
+                    .chain(&self.main_alternatives)
+                    .cloned()
+                    .chain(index.then(|| ".".to_string()))
+                    .collect()
+            }
             None => vec![subpath.to_string()],
         }
     }
@@ -277,18 +283,16 @@ impl Package {
         is_hidden(&self.dir, file)
     }
 
-    /// The first module among `targets`, preferring one with code over a
-    /// declaration file that only describes it.
-    pub fn find_module(&self, targets: &[String], files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-        let modules: Vec<PathBuf> = targets
+    /// The modules among `targets`, leaving out declaration files when there is
+    /// one with code, which they only describe.
+    pub fn find_modules(&self, targets: &[String], files: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+        let modules: BTreeSet<PathBuf> = targets
             .iter()
             .filter_map(|t| source_for_output(&self.dir, t, &self.outputs, files))
             .collect();
-        modules
-            .iter()
-            .find(|m| !is_declaration(m))
-            .or(modules.first())
-            .cloned()
+        let (declarations, code): (BTreeSet<_>, BTreeSet<_>) =
+            modules.into_iter().partition(|m| is_declaration(m));
+        if code.is_empty() { declarations } else { code }
     }
 
     /// Whether any of `targets` names an existing file, be it a stylesheet,

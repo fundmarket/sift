@@ -2,6 +2,7 @@ mod resolver;
 
 use self::resolver::Resolver;
 use self::resolver::Target;
+use self::resolver::Targets;
 use crate::parse::Binding;
 use crate::parse::ModuleFacts;
 use crate::parse::parse_file;
@@ -48,18 +49,31 @@ struct Module {
     path: PathBuf,
     package: usize,
     facts: ModuleFacts,
-    targets: HashMap<String, Target>,
+    targets: HashMap<String, Targets>,
     /// In the order of `facts.type_requests`.
-    type_targets: Vec<Target>,
+    type_targets: Vec<Targets>,
     url_targets: Vec<usize>,
 }
 
 impl Module {
+    /// The modules `specifier`, one of `facts.requests`, can load.
+    fn modules(&self, specifier: &str) -> impl Iterator<Item = usize> {
+        self.targets
+            .get(specifier)
+            .into_iter()
+            .flat_map(Targets::modules)
+    }
+
+    /// The modules every export but the default is re-exported from.
+    fn stars(&self) -> impl Iterator<Item = usize> {
+        self.facts.stars.iter().flat_map(|s| self.modules(s))
+    }
+
     /// Modules named for their types or by URL, any of whose exports may be used.
     fn referenced(&self) -> impl Iterator<Item = usize> {
         self.type_targets
             .iter()
-            .filter_map(Target::module)
+            .flat_map(Targets::modules)
             .chain(self.url_targets.iter().copied())
     }
 }
@@ -97,7 +111,7 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
             .iter()
             .map(|r| match package_name(&r.specifier) {
                 // `types="node"` names `@types/node`, not the npm package `node`.
-                "node" => Target::Builtin,
+                "node" => Target::Builtin.into(),
                 _ => resolver.resolve(&module.path, &r.specifier),
             })
             .collect();
@@ -105,7 +119,7 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
             .facts
             .urls
             .iter()
-            .filter_map(|url| resolver.resolve_url(&module.path, url))
+            .flat_map(|url| resolver.resolve_url(&module.path, url))
             .collect();
     }
 
@@ -131,12 +145,8 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     for &m in &reachable {
         let module = &modules[m];
         for u in &module.facts.uses {
-            let Some(target) = module.targets.get(&u.specifier).and_then(Target::module) else {
-                continue;
-            };
-            match &u.binding {
-                Binding::Named(name) => marker.mark(target, name),
-                Binding::All => marker.mark_all(target),
+            for target in module.modules(&u.specifier) {
+                marker.mark_binding(target, &u.binding);
             }
         }
         for target in module.referenced() {
@@ -210,7 +220,7 @@ fn reachable(modules: &[Module], roots: impl Iterator<Item = usize>) -> HashSet<
         if !seen.insert(m) {
             continue;
         }
-        queue.extend(modules[m].targets.values().filter_map(Target::module));
+        queue.extend(modules[m].targets.values().flat_map(Targets::modules));
         queue.extend(modules[m].referenced());
     }
     seen
@@ -226,6 +236,13 @@ struct Marker<'a> {
 }
 
 impl Marker<'_> {
+    fn mark_binding(&mut self, m: usize, binding: &Binding) {
+        match binding {
+            Binding::Named(name) => self.mark(m, name),
+            Binding::All => self.mark_all(m),
+        }
+    }
+
     fn mark(&mut self, m: usize, name: &str) {
         if !self.used.insert((m, name.to_string())) {
             return;
@@ -236,22 +253,13 @@ impl Marker<'_> {
             return;
         }
         if let Some(r) = module.facts.reexports.iter().find(|r| r.name == name) {
-            if let Some(target) = module.targets.get(&r.specifier).and_then(Target::module) {
-                match &r.binding {
-                    Binding::Named(imported) => self.mark(target, imported),
-                    Binding::All => self.mark_all(target),
-                }
+            for target in module.modules(&r.specifier) {
+                self.mark_binding(target, &r.binding);
             }
             return;
         }
         if name != "default" {
-            let stars: Vec<usize> = module
-                .facts
-                .stars
-                .iter()
-                .filter_map(|s| module.targets.get(s).and_then(Target::module))
-                .collect();
-            for target in stars {
+            for target in module.stars() {
                 self.mark(target, name);
             }
         }
@@ -273,13 +281,7 @@ impl Marker<'_> {
         for name in names {
             self.mark(m, &name);
         }
-        let stars: Vec<usize> = module
-            .facts
-            .stars
-            .iter()
-            .filter_map(|s| module.targets.get(s).and_then(Target::module))
-            .collect();
-        for target in stars {
+        for target in module.stars() {
             self.mark_all(target);
         }
     }
@@ -303,11 +305,8 @@ fn dependencies(
         let module = &modules[m];
         let package = &workspace.packages[module.package];
         for r in &module.facts.requests {
-            let targets = module
-                .targets
-                .get(&r.specifier)
-                .map_or(&[][..], Target::alternatives);
-            for target in targets {
+            let targets = module.targets.get(&r.specifier);
+            for target in targets.into_iter().flat_map(Targets::iter) {
                 match target {
                     Target::Package { name, .. } => {
                         used[module.package].insert(name.clone());
@@ -326,7 +325,7 @@ fn dependencies(
             }
         }
         for (r, target) in module.facts.type_requests.iter().zip(&module.type_targets) {
-            for target in target.alternatives() {
+            for target in target.iter() {
                 match target {
                     Target::Package { name, .. } => {
                         let types = types_package(name);

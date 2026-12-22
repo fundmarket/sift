@@ -1,9 +1,6 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Conditions tried before any other.
-const PREFERRED_CONDITIONS: &[&str] = &["types", "import", "default", "require"];
-
 /// The `exports` or `imports` field of a manifest: subpath, or pattern with a
 /// `*`, → target.
 #[derive(Debug, Default)]
@@ -36,7 +33,7 @@ impl Subpaths {
         self.targets.keys().map(String::as_str)
     }
 
-    /// What `subpath` can stand for, most preferred first; empty when nothing
+    /// What `subpath` can stand for, under any condition; empty when nothing
     /// matches it or a `null` target excludes it.
     pub fn targets(&self, subpath: &str) -> Vec<String> {
         if let Some(target) = self.targets.get(subpath)
@@ -104,16 +101,7 @@ fn leaves(target: &Value) -> Vec<&str> {
     match target {
         Value::String(s) => vec![s],
         Value::Array(fallbacks) => fallbacks.iter().flat_map(leaves).collect(),
-        Value::Object(conditions) => {
-            let preferred = PREFERRED_CONDITIONS
-                .iter()
-                .filter_map(|c| conditions.get(*c));
-            let others = conditions
-                .iter()
-                .filter(|(c, _)| !PREFERRED_CONDITIONS.contains(&c.as_str()))
-                .map(|(_, target)| target);
-            preferred.chain(others).flat_map(leaves).collect()
-        }
+        Value::Object(conditions) => conditions.values().flat_map(leaves).collect(),
         _ => vec![],
     }
 }
@@ -122,17 +110,19 @@ fn leaves(target: &Value) -> Vec<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::BTreeSet;
 
     #[test]
-    fn condition_order() {
+    fn leaves_of_every_condition() {
         let target = json!({
             "browser": "./browser.js",
             "require": "./r.cjs",
             "import": { "node": null, "types": "./i.d.ts", "default": ["./i.js", "./j.js"] },
         });
+        let leaves: BTreeSet<_> = leaves(&target).into_iter().collect();
         assert_eq!(
-            leaves(&target),
-            ["./i.d.ts", "./i.js", "./j.js", "./r.cjs", "./browser.js"]
+            leaves,
+            BTreeSet::from(["./browser.js", "./i.d.ts", "./i.js", "./j.js", "./r.cjs"])
         );
     }
 

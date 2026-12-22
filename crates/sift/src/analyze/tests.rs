@@ -958,3 +958,166 @@ fn reached_hidden_files_are_analyzed() {
         assert_eq!(bare_names(&report.unresolved_imports), ["./gone"]);
     }
 }
+
+const CONDITIONS: &[(&str, &str)] = &[
+    (
+        "packages/a/src/n.ts",
+        "export const x = 1;\nexport const unusedN = 1;\n",
+    ),
+    (
+        "packages/a/src/b.ts",
+        "export * from \"./impl.js\";\nexport const unusedB = 1;\n",
+    ),
+    (
+        "packages/a/src/impl.ts",
+        "export const x = 1;\nexport const unusedImpl = 1;\n",
+    ),
+    ("packages/a/src/unnamed.ts", ""),
+];
+
+#[test]
+fn every_condition_is_reached() {
+    for a in [
+        r#"{ "name": "a", "exports": { "node": "./src/n.ts", "browser": "./src/b.ts" } }"#,
+        r#"{ "name": "a", "exports": { ".": { "node": "./dist/n.js", "browser": "./dist/b.js" } } }"#,
+        r#"{ "name": "a", "exports": { ".": { "import": { "node": "./src/n.ts", "default": "./src/b.ts" } } } }"#,
+        r#"{ "name": "a", "exports": { ".": [{ "node": "./src/n.ts" }, "./src/b.ts"] } }"#,
+        r#"{ "name": "a", "main": "./src/n.ts", "exports": { ".": "./src/b.ts" } }"#,
+        r#"{ "name": "a", "main": "./src/n.ts", "module": "./src/b.ts" }"#,
+    ] {
+        let report = report(a, "import { x } from \"a\";\nx;\n", CONDITIONS);
+        assert_eq!(unused_files(&report), ["unnamed.ts"], "{a}");
+        assert_eq!(
+            bare_names(&report.unused_exports),
+            ["unusedB", "unusedImpl", "unusedN"],
+            "{a}"
+        );
+    }
+}
+
+#[test]
+fn every_condition_of_a_subpath_is_an_entry() {
+    let report = report(
+        r#"{ "name": "a", "exports": {
+            "./one": { "node": "./src/n.ts", "browser": "./src/b.ts" },
+            "./any/*": { "node": "./src/node/*.ts", "browser": "./src/browser/*.ts" }
+        } }"#,
+        "",
+        &[
+            CONDITIONS,
+            &[
+                ("packages/a/src/node/p.ts", "export const pn = 1;\n"),
+                ("packages/a/src/browser/p.ts", "export const pb = 1;\n"),
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(unused_files(&report), ["unnamed.ts"]);
+    assert_eq!(
+        bare_names(&report.unused_exports),
+        ["unusedB", "pb", "x", "unusedImpl", "x", "unusedN", "pn"]
+    );
+}
+
+#[test]
+fn every_condition_of_a_subpath_import_is_reached() {
+    for db in [
+        r#"{ "node": "./src/n.ts", "browser": "./src/b.ts" }"#,
+        r#"[{ "node": "./dist/n.js" }, "./dist/b.js"]"#,
+    ] {
+        for index in [
+            "import { x } from \"#db\";\nx;\n",
+            "export { x } from \"#db\";\n",
+            "export * from \"#db\";\n",
+        ] {
+            let report = report(
+                &format!(
+                    r##"{{ "name": "a", "main": "./src/index.ts", "imports": {{ "#db": {db} }} }}"##
+                ),
+                "import { x } from \"a\";\nx;\n",
+                &[CONDITIONS, &[("packages/a/src/index.ts", index)]].concat(),
+            );
+            assert_eq!(unused_files(&report), ["unnamed.ts"], "{db} {index}");
+            assert_eq!(
+                bare_names(&report.unused_exports),
+                ["unusedB", "unusedImpl", "unusedN"],
+                "{db} {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn subpath_import_of_a_module_or_a_package() {
+    let report = report(
+        r##"{
+            "name": "a",
+            "main": "./src/index.ts",
+            "dependencies": { "b": "*" },
+            "imports": { "#db": { "node": "b", "default": "./src/n.ts" } }
+        }"##,
+        "export const x = 1;\nexport const unusedMain = 1;\n",
+        &[
+            CONDITIONS,
+            &[(
+                "packages/a/src/index.ts",
+                "import { x } from \"#db\";\nx;\n",
+            )],
+        ]
+        .concat(),
+    );
+    assert_eq!(unused_files(&report), ["b.ts", "impl.ts", "unnamed.ts"]);
+    assert_eq!(
+        bare_names(&report.unused_exports),
+        ["unusedN", "unusedMain"]
+    );
+}
+
+#[test]
+fn declaration_does_not_stand_in_for_code() {
+    for a in [
+        r#"{ "name": "a", "exports": { "types": "./types.d.ts", "node": "./src/n.ts", "browser": "./src/b.ts" } }"#,
+        r#"{ "name": "a", "main": "./src/n.ts", "module": "./src/b.ts", "types": "./types.d.ts" }"#,
+    ] {
+        let report = report(
+            a,
+            "import { x } from \"a\";\nx;\n",
+            &[
+                CONDITIONS,
+                &[(
+                    "packages/a/types.d.ts",
+                    "export * from \"./src/declared.js\";\n",
+                )],
+                &[("packages/a/src/declared.ts", "export const x = 1;\n")],
+            ]
+            .concat(),
+        );
+        assert_eq!(unused_files(&report), ["unnamed.ts"], "{a}");
+        assert_eq!(
+            bare_names(&report.unused_exports),
+            ["unusedB", "x", "unusedImpl", "unusedN"],
+            "{a}"
+        );
+    }
+}
+
+#[test]
+fn index_stands_in_for_a_missing_main() {
+    for (fields, unused) in [
+        (r#""main": "./src/n.ts""#, &["index.ts"][..]),
+        (r#""main": "./src/gone.ts""#, &["n.ts"]),
+        (r#""types": "./types.d.ts""#, &["n.ts"]),
+        (r#""module": "./src/n.ts""#, &[]),
+    ] {
+        let report = report(
+            &format!(r#"{{ "name": "a", {fields} }}"#),
+            "import \"a\";\n",
+            &[
+                ("packages/a/index.ts", ""),
+                ("packages/a/types.d.ts", ""),
+                ("packages/a/src/n.ts", ""),
+            ],
+        );
+        assert_eq!(unused_files(&report), unused, "{fields}");
+    }
+}

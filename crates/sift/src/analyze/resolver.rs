@@ -11,51 +11,66 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
+/// What a specifier can stand for. Conditions in `exports` and `imports` can
+/// name several modules and packages; which apply depends on the tool that loads
+/// the importing module.
+#[derive(Debug)]
+pub struct Targets(Vec<Target>);
+
+#[derive(Debug)]
 pub enum Target {
-    Module(usize),
-    /// A bare specifier; `module` is set when it names a module in the workspace,
-    /// `unresolved` when it names a workspace package but no file in it.
+    /// A relative path, an alias or a path in `imports`.
+    Path(Location),
+    /// A bare specifier. `location` is `None` for a package outside the workspace.
     Package {
         name: String,
-        module: Option<usize>,
-        unresolved: bool,
+        location: Option<Location>,
     },
-    /// A `#name` import, whose conditions can name a module as well as packages.
-    Conditional(Vec<Target>),
     /// A Node.js module, named with the `node:` prefix.
     Builtin,
     /// Any other URL-like specifier (`virtual:`, `data:`, `https:`).
     External,
-    Asset,
-    Unresolved,
 }
 
-impl Target {
-    pub fn module(&self) -> Option<usize> {
-        match self {
-            Self::Conditional(targets) => targets.iter().find_map(Self::module),
-            Self::Module(m)
-            | Self::Package {
-                module: Some(m), ..
-            } => Some(*m),
-            _ => None,
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    Module(usize),
+    /// An existing file that isn't a module of the workspace.
+    File,
+    Missing,
+}
+
+impl Targets {
+    pub fn iter(&self) -> impl Iterator<Item = &Target> {
+        self.0.iter()
+    }
+
+    pub fn modules(&self) -> impl Iterator<Item = usize> {
+        self.0.iter().filter_map(|t| match t.location()? {
+            Location::Module(m) => Some(m),
+            Location::File | Location::Missing => None,
+        })
     }
 
     pub fn is_unresolved(&self) -> bool {
-        match self {
-            Self::Conditional(targets) => targets.iter().all(Self::is_unresolved),
-            Self::Package { unresolved, .. } => *unresolved,
-            Self::Unresolved => true,
-            _ => false,
-        }
+        self.0
+            .iter()
+            .all(|t| t.location() == Some(Location::Missing))
     }
+}
 
-    pub fn alternatives(&self) -> &[Self] {
+impl From<Target> for Targets {
+    fn from(target: Target) -> Self {
+        Self(vec![target])
+    }
+}
+
+impl Target {
+    fn location(&self) -> Option<Location> {
         match self {
-            Self::Conditional(targets) => targets,
-            target => std::slice::from_ref(target),
+            Self::Path(location) => Some(*location),
+            Self::Package { location, .. } => *location,
+            Self::Builtin | Self::External => None,
         }
     }
 }
@@ -123,43 +138,58 @@ impl<'a> Resolver<'a> {
         self.id(&file)
     }
 
-    pub fn resolve(&self, from: &Path, specifier: &str) -> Target {
+    /// Where the modules `paths` name in `package` are, or whether there is any
+    /// other file they name.
+    fn locate(&self, package: &Package, paths: &[String]) -> Vec<Location> {
+        let modules = package.find_modules(paths, &self.files);
+        if !modules.is_empty() {
+            return modules
+                .iter()
+                .map(|m| Location::Module(self.ids[m]))
+                .collect();
+        }
+        vec![if package.has_file(paths) {
+            Location::File
+        } else {
+            Location::Missing
+        }]
+    }
+
+    pub fn resolve(&self, from: &Path, specifier: &str) -> Targets {
         if let Some(target) = self.resolve_alias(from, specifier) {
-            return target;
+            return target.into();
         }
         let specifier = without_query(specifier);
         if specifier.starts_with("node:") {
-            return Target::Builtin;
+            return Target::Builtin.into();
         }
         if specifier.starts_with('.') || specifier.starts_with('/') {
             let base = normalize(&from.parent().unwrap_or(Path::new("")).join(specifier));
-            return match resolve_file(&base, &self.files) {
-                Some(path) => Target::Module(self.ids[&path]),
-                None if is_asset(&base) => Target::Asset,
-                None => Target::Unresolved,
+            let location = match resolve_file(&base, &self.files) {
+                Some(path) => Location::Module(self.ids[&path]),
+                None if is_asset(&base) => Location::File,
+                None => Location::Missing,
             };
+            return Target::Path(location).into();
         }
         if specifier.starts_with('#') {
             return self.resolve_subpath_import(from, specifier);
         }
         if !is_bare(specifier) {
-            return Target::External;
+            return Target::External.into();
         }
         let name = package_name(specifier);
-        let (module, unresolved) = match self.packages_by_name.get(name) {
-            Some(package) => {
-                let targets = package.targets(&format!(".{}", &specifier[name.len()..]));
-                let module = package.find_module(&targets, &self.files);
-                let unresolved = module.is_none() && !package.has_file(&targets);
-                (module, unresolved)
-            }
-            None => (None, false),
-        };
-        Target::Package {
+        let package = |location| Target::Package {
             name: name.to_string(),
-            module: module.map(|p| self.ids[&p]),
-            unresolved,
-        }
+            location,
+        };
+        let Some(member) = self.packages_by_name.get(name) else {
+            return package(None).into();
+        };
+        let subpath = format!(".{}", &specifier[name.len()..]);
+        let paths = member.targets(&subpath, &self.files);
+        let locations = self.locate(member, &paths);
+        Targets(locations.into_iter().map(|l| package(Some(l))).collect())
     }
 
     /// Resolves a specifier through the `paths` of the importing package's tsconfig
@@ -170,15 +200,15 @@ impl<'a> Resolver<'a> {
         }
         let specifier = without_query(specifier);
         let package = &self.workspace.packages[self.package_of(from)?];
-        let target = package
+        let location = package
             .paths
             .iter()
             .flat_map(|paths| paths.candidates(specifier))
             // An alias into `node_modules` only picks a dependency's types.
             .filter(|path| !path.components().any(|c| c.as_os_str() == "node_modules"))
             .find_map(|path| match self.module_at(&path) {
-                Some(module) => Some(Target::Module(module)),
-                None => path.is_file().then_some(Target::Asset),
+                Some(module) => Some(Location::Module(module)),
+                None => path.is_file().then_some(Location::File),
             })?;
         let name = package_name(specifier);
         if package.declared.contains(name) {
@@ -186,44 +216,39 @@ impl<'a> Resolver<'a> {
             // loads the declared package.
             return Some(Target::Package {
                 name: name.to_string(),
-                module: target.module(),
-                unresolved: false,
+                location: Some(location),
             });
         }
-        Some(target)
+        Some(Target::Path(location))
     }
 
-    /// The module a relative URL names, if any. A URL of a directory means the
+    /// The modules a relative URL names, if any. A URL of a directory means the
     /// directory itself, not its index module.
-    pub fn resolve_url(&self, from: &Path, url: &str) -> Option<usize> {
+    pub fn resolve_url(&self, from: &Path, url: &str) -> Vec<usize> {
         let path = url.split(['?', '#']).next().unwrap_or(url);
-        if from.parent()?.join(path).is_dir() {
-            return None;
+        if from.parent().is_some_and(|dir| dir.join(path).is_dir()) {
+            return vec![];
         }
-        self.resolve(from, url).module()
+        self.resolve(from, url).modules().collect()
     }
 
     /// `#name`, through the `imports` of the package `from` is in.
-    fn resolve_subpath_import(&self, from: &Path, specifier: &str) -> Target {
+    fn resolve_subpath_import(&self, from: &Path, specifier: &str) -> Targets {
         let Some(package) = self.package_of(from).map(|p| &self.workspace.packages[p]) else {
-            return Target::Unresolved;
+            return Target::Path(Location::Missing).into();
         };
         let (paths, specifiers): (Vec<String>, Vec<String>) = package
             .imports
             .targets(specifier)
             .into_iter()
             .partition(|t| t.starts_with('.'));
-        let own = match package.find_module(&paths, &self.files) {
-            Some(path) => Target::Module(self.ids[&path]),
-            None if package.has_file(&paths) => Target::Asset,
-            None => Target::Unresolved,
-        };
+        let own = self.locate(package, &paths).into_iter().map(Target::Path);
         let others = specifiers
             .iter()
             // A target can't be another subpath import.
             .filter(|s| !s.starts_with('#'))
-            .map(|s| self.resolve(from, s));
-        Target::Conditional(std::iter::once(own).chain(others).collect())
+            .flat_map(|s| self.resolve(from, s).0);
+        Targets(own.chain(others).collect())
     }
 }
 
