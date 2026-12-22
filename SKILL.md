@@ -23,7 +23,7 @@ The root `package.json` must have a `workspaces` array of directories and globs:
 - **Unlisted dependencies** — packages imported but not declared in the importing package's manifest (`peerDependencies` and `optionalDependencies` count as declared, and are never reported as unused)
 - **Unresolved imports** — relative, workspace or `#name` imports that resolve to no file, including subpaths a workspace package's `exports` doesn't list
 
-A module is reached through `import`/`export … from`, `import()`, `require("x")` with a literal argument (unless `require` is a local binding, such as a `createRequire` result), `import x = require("x")`, `import("x").T` in types, `/// <reference types|path="x" />` at the top of a file, and `new URL("./x", import.meta.url)`. All but the first count every export of the target as used. A `new URL` target that doesn't exist is not reported, and a declared `@types/x` satisfies `import("x").T` and `/// <reference types="x" />` without `x`.
+A module is reached through `import`/`export … from`, `import()`, `require("x")` and `require.resolve("x")` with a literal argument (unless `require` is a local binding, such as a `createRequire` result), `import x = require("x")`, `import("x").T` in types, `/// <reference types|path="x" />` at the top of a file, and `new URL("./x", import.meta.url)`. All but the first count every export of the target as used. A `new URL` target that doesn't exist is not reported, and a declared `@types/x` satisfies `import("x").T` and `/// <reference types="x" />` without `x`.
 
 ## What counts as an entry point
 

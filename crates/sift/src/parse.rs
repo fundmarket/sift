@@ -26,7 +26,7 @@ use std::path::Path;
 #[derive(Debug, Default)]
 pub struct ModuleFacts {
     /// Every module this one depends on: imports, re-exports, dynamic imports,
-    /// `require` and `/// <reference path />`.
+    /// `require`, `require.resolve` and `/// <reference path />`.
     pub requests: Vec<Request>,
     /// Packages named only for their types: `import("x").T` and
     /// `/// <reference types="x" />`. `@types/x` satisfies these on its own.
@@ -248,23 +248,35 @@ fn export_name(entry: &ExportEntry<'_>) -> Option<String> {
     }
 }
 
-/// `x` in `require("x")`, unless `require` is a binding of the module's own.
+/// `x` in `require("x")` and `require.resolve("x")`, unless `require` is a
+/// binding of the module's own.
 fn required<'a>(call: &CallExpression<'a>, semantic: &Semantic<'a>) -> Option<&'a str> {
-    let Expression::Identifier(callee) = call.callee.get_inner_expression() else {
-        return None;
+    let callee = match call.callee.get_member_expr() {
+        Some(member) if member.static_property_name()? == "resolve" => member.object(),
+        Some(_) => return None,
+        None => &call.callee,
     };
-    if callee.name != "require" {
-        return None;
-    }
-    let scoping = semantic.scoping();
-    let symbol = scoping
-        .get_reference(callee.reference_id.get()?)
-        .symbol_id();
-    // `declare const require: …` describes the global rather than shadowing it.
-    if symbol.is_some_and(|s| !scoping.symbol_flags(s).is_ambient()) {
+    if !is_global_require(callee, semantic) {
         return None;
     }
     literal(call.arguments.first()?.as_expression()?)
+}
+
+fn is_global_require(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::Identifier(identifier) = expression.get_inner_expression() else {
+        return false;
+    };
+    if identifier.name != "require" {
+        return false;
+    }
+    let scoping = semantic.scoping();
+    // `declare const require: …` describes the global rather than shadowing it.
+    identifier.reference_id.get().is_some_and(|id| {
+        scoping
+            .get_reference(id)
+            .symbol_id()
+            .is_none_or(|symbol| scoping.symbol_flags(symbol).is_ambient())
+    })
 }
 
 /// `./x` in `new URL("x", import.meta.url)`.
@@ -556,11 +568,42 @@ mod tests {
     }
 
     #[test]
+    fn require_resolve_calls() {
+        let f = facts(
+            "require.resolve(\"a\");\nrequire.resolve(`./b.cjs`, { paths: [dir] });\nrequire?.resolve(\"c\");\nrequire.resolve?.(\"d\");\n(require?.resolve)(\"e\");\n(require as any).resolve!(\"f\");\nrequire[\"resolve\"](\"g\");\n",
+        );
+        assert_eq!(
+            specifiers(&f.requests),
+            [
+                ("a", 1),
+                ("./b.cjs", 2),
+                ("c", 3),
+                ("d", 4),
+                ("e", 5),
+                ("f", 6),
+                ("g", 7)
+            ]
+        );
+        assert!(uses_all(&f, "./b.cjs"));
+    }
+
+    #[test]
+    fn other_resolve_calls_are_ignored() {
+        let f = facts(
+            "require.resolve.paths(\"a\");\nrequire.main(\"b\");\nrequire[resolve](\"c\");\npath.resolve(\"d\");\nmodule.require.resolve(\"e\");\nresolve(\"f\");\nrequire.resolve(\"g\" + n);\nrequire.resolve();\n",
+        );
+        assert!(f.requests.is_empty());
+        assert!(f.uses.is_empty());
+    }
+
+    #[test]
     fn locally_bound_require_is_ignored() {
         for source in [
             "function f(require) { return require(\"a\"); }\n",
             "function require(x) {}\nrequire(\"a\");\n",
             "const require = make();\nrequire(\"a\");\n",
+            "function f(require) { return require.resolve(\"a\"); }\n",
+            "const require = make();\nrequire?.resolve(\"a\");\n",
             "import { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nrequire(\"a\");\n",
         ] {
             let f = facts(source);
@@ -575,8 +618,14 @@ mod tests {
             "declare var require: any;",
             "declare function require(id: string): any;",
         ] {
-            let f = facts(&format!("{declaration}\nrequire(\"a\");\n"));
-            assert_eq!(specifiers(&f.requests), [("a", 2)], "{declaration}");
+            let f = facts(&format!(
+                "{declaration}\nrequire(\"a\");\nrequire.resolve(\"b\");\n"
+            ));
+            assert_eq!(
+                specifiers(&f.requests),
+                [("a", 2), ("b", 3)],
+                "{declaration}"
+            );
         }
     }
 
