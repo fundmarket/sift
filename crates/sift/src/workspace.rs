@@ -1,13 +1,13 @@
 use crate::config::Config;
 use crate::config::PackageConfig;
 use crate::members::package_dirs;
+use crate::subpaths::Subpaths;
 use crate::tsconfig;
 use crate::tsconfig::Output;
 use crate::tsconfig::Paths;
 use anyhow::Context;
 use anyhow::bail;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Component;
 use std::path::Path;
@@ -34,8 +34,10 @@ pub struct Package {
     /// `declared` plus `peerDependencies` and `optionalDependencies`, which may
     /// be imported but need not be.
     pub allowed: BTreeSet<String>,
-    /// Modules other packages import this package through, by subpath (`"."`, `"./admin"`).
-    pub public_entries: BTreeMap<String, PathBuf>,
+    main: Option<String>,
+    exports: Option<Subpaths>,
+    /// Modules other packages import this package through.
+    pub public_entries: BTreeSet<PathBuf>,
     /// Modules run directly (`index.html`, tests, tool configs, `sift.toml`
     /// entries), whose exports nobody imports.
     pub run_entries: BTreeSet<PathBuf>,
@@ -127,7 +129,11 @@ impl Package {
         let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
 
         let resolve_path = |path: &str| source_for_output(dir, path, &outputs, &file_set);
-        let public_entries = public_entries(&manifest, resolve_path);
+        let main = manifest
+            .get("main")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let exports = Subpaths::from_exports(manifest.get("exports"));
         let scripts: Vec<String> = manifest
             .get("scripts")
             .and_then(Value::as_object)
@@ -143,29 +149,59 @@ impl Package {
         script_commands(root, dir, &scripts, &declared, &mut implicit_uses);
         css_uses(&with_extensions(&walked, &["css"]), &mut implicit_uses)?;
 
-        Ok(Self {
+        let mut package = Self {
             name,
             dir: dir.to_path_buf(),
             manifest: manifest_path,
             declared,
             allowed,
-            public_entries,
+            main,
+            exports,
+            public_entries: BTreeSet::new(),
             run_entries,
             files,
             outputs,
             paths: tsconfigs.paths,
             implicit_uses,
             ignore_dependencies: package_config.ignore_dependencies.into_iter().collect(),
-        })
+        };
+        package.public_entries = package.find_public_entries(&file_set);
+        Ok(package)
+    }
+
+    fn find_public_entries(&self, files: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+        let main = self.find_module(self.main.as_slice(), files);
+        let exported = self
+            .exports
+            .iter()
+            .flat_map(Subpaths::keys)
+            .filter_map(|subpath| self.entry_for(subpath, files));
+        main.into_iter().chain(exported).collect()
     }
 
     /// The module behind `import "<name>/<subpath>"`.
     pub fn entry_for(&self, subpath: &str, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-        if let Some(entry) = self.public_entries.get(subpath) {
-            return Some(entry.clone());
+        let mut targets = self.exports.as_ref().map_or_default(|e| e.targets(subpath));
+        if subpath == "." {
+            targets.extend(self.main.clone());
+        } else {
+            targets.push(subpath.to_string());
         }
-        let rest = subpath.strip_prefix("./")?;
-        source_for_output(&self.dir, rest, &self.outputs, files)
+        self.find_module(&targets, files)
+    }
+
+    /// The first module among `targets`, preferring one with code over a
+    /// declaration file that only describes it.
+    fn find_module(&self, targets: &[String], files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+        let modules: Vec<PathBuf> = targets
+            .iter()
+            .filter_map(|t| source_for_output(&self.dir, t, &self.outputs, files))
+            .collect();
+        modules
+            .iter()
+            .find(|m| !is_declaration(m))
+            .or(modules.first())
+            .cloned()
     }
 }
 
@@ -175,45 +211,6 @@ fn dependency_names(manifest: &Value, sections: &[&str]) -> BTreeSet<String> {
         .filter_map(|section| manifest.get(*section).and_then(Value::as_object))
         .flat_map(|deps| deps.keys().cloned())
         .collect()
-}
-
-fn public_entries(
-    manifest: &Value,
-    resolve_path: impl Fn(&str) -> Option<PathBuf>,
-) -> BTreeMap<String, PathBuf> {
-    let mut entries = BTreeMap::new();
-    if let Some(main) = manifest.get("main").and_then(Value::as_str)
-        && let Some(path) = resolve_path(main)
-    {
-        entries.insert(".".to_string(), path);
-    }
-    match manifest.get("exports") {
-        Some(Value::String(target)) => {
-            if let Some(path) = resolve_path(target) {
-                entries.insert(".".to_string(), path);
-            }
-        }
-        Some(Value::Object(map)) => {
-            for (subpath, target) in map {
-                if let Some(path) = export_target(target).and_then(&resolve_path) {
-                    entries.insert(subpath.clone(), path);
-                }
-            }
-        }
-        _ => {}
-    }
-    entries
-}
-
-/// The path an `exports` entry points at, preferring the TypeScript sources.
-fn export_target(target: &Value) -> Option<&str> {
-    match target {
-        Value::String(s) => Some(s),
-        Value::Object(conditions) => ["types", "import", "default", "require"]
-            .iter()
-            .find_map(|c| conditions.get(*c).and_then(export_target)),
-        _ => None,
-    }
 }
 
 /// The source behind a path in a manifest or `index.html`, which often names the
@@ -246,6 +243,15 @@ pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
         }
     }
     candidates.push(base.to_path_buf());
+    for (declaration, ts) in [
+        (".d.ts", &[".ts", ".tsx"][..]),
+        (".d.mts", &[".mts"]),
+        (".d.cts", &[".cts"]),
+    ] {
+        if let Some(stem) = base_str.strip_suffix(declaration) {
+            candidates.extend(ts.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))));
+        }
+    }
     for ext in [".ts", ".tsx", ".d.ts", ".js", ".jsx"] {
         candidates.push(PathBuf::from(format!("{base_str}{ext}")));
     }

@@ -23,6 +23,7 @@ The following is an overview of the contents of this workspace. Make sure to upd
   - `src/config.rs` — `sift.toml`: per-package `entries` and `ignore-dependencies`
   - `src/members.rs` — finds the package directories the root `workspaces` globs select
   - `src/workspace.rs` — loads the npm workspace: packages from the root `package.json` `workspaces`, their declared dependencies, public entries (`main`/`exports`), run entries (`index.html` `src=`, `tests/*`, tool configs, declaration files, `sift.toml` entries) and packages used outside imports (scripts, CSS `@import`/`@plugin`)
+  - `src/subpaths.rs` — the `exports` map of a `package.json`: which targets a subpath can stand for, across conditions
   - `src/tsconfig.rs` — reads each package's `tsconfig*.json` (following `extends`) for `outDir`/`rootDir`, to map compiled paths back to sources, for `paths` import aliases, and for packages named by `types`/`extends`
   - `src/parse.rs` — parses one module with oxc into imports, exports, re-exports and requests (including `require`, type imports, reference directives and `new URL(…, import.meta.url)`)
   - `src/analyze.rs` — resolves imports, walks the module graph from the entries and builds the `Report` (unused files, exports and dependencies; unlisted dependencies; unresolved imports)

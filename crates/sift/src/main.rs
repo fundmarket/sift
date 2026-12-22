@@ -10,6 +10,7 @@ mod analyze;
 mod config;
 mod members;
 mod parse;
+mod subpaths;
 mod tsconfig;
 mod workspace;
 

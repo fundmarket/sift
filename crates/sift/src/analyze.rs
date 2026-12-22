@@ -161,7 +161,7 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     let roots = workspace
         .packages
         .iter()
-        .flat_map(|p| p.public_entries.values())
+        .flat_map(|p| &p.public_entries)
         .filter_map(|p| ids.get(p).copied())
         .chain(run_entries.iter().copied());
     let reachable = reachable(&modules, roots);
