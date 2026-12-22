@@ -1,8 +1,14 @@
+use crate::workspace::is_bare;
 use anyhow::Context;
 use anyhow::bail;
 use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
+use oxc_ast::ast::CallExpression;
+use oxc_ast::ast::Expression;
+use oxc_ast::ast::NewExpression;
 use oxc_ast::ast::Program;
 use oxc_parser::Parser;
+use oxc_semantic::Semantic;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::GetSpan;
 use oxc_span::SourceType;
@@ -19,8 +25,15 @@ use std::path::Path;
 /// What a module imports and exports, as far as the module graph is concerned.
 #[derive(Debug, Default)]
 pub struct ModuleFacts {
-    /// Every module this one depends on: imports, re-exports and dynamic imports.
+    /// Every module this one depends on: imports, re-exports, dynamic imports,
+    /// `require` and `/// <reference path />`.
     pub requests: Vec<Request>,
+    /// Packages named only for their types: `import("x").T` and
+    /// `/// <reference types="x" />`. `@types/x` satisfies these on its own.
+    pub type_requests: Vec<Request>,
+    /// Relative paths in `new URL("x", import.meta.url)`. They need not name a
+    /// module, or exist.
+    pub urls: Vec<String>,
     /// Bindings taken from other modules.
     pub uses: Vec<Use>,
     /// Bindings declared here and exported.
@@ -29,6 +42,24 @@ pub struct ModuleFacts {
     pub reexports: Vec<ReExport>,
     /// `export * from "x"`.
     pub stars: Vec<String>,
+}
+
+impl ModuleFacts {
+    fn request_all(&mut self, specifier: String, line: u32) {
+        self.uses.push(Use {
+            specifier: specifier.clone(),
+            binding: Binding::All,
+        });
+        self.requests.push(Request { specifier, line });
+    }
+
+    fn request_types(&mut self, specifier: String, line: u32) {
+        if is_bare(&specifier) {
+            self.type_requests.push(Request { specifier, line });
+        } else {
+            self.request_all(specifier, line);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -40,7 +71,8 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Binding {
     Named(String),
-    /// A namespace import or a dynamic import: every export may be used.
+    /// Taken as a whole, by a namespace import, a dynamic import or `require`:
+    /// every export may be used.
     All,
 }
 
@@ -102,17 +134,43 @@ pub fn parse_source(path: &Path, source: &str) -> anyhow::Result<ModuleFacts> {
         let text =
             &source[dynamic.module_request.start as usize..dynamic.module_request.end as usize];
         if let Some(specifier) = string_literal(text) {
-            facts.requests.push(Request {
-                specifier: specifier.to_string(),
-                line: lines.line(dynamic.span),
-            });
-            facts.uses.push(Use {
-                specifier: specifier.to_string(),
-                binding: Binding::All,
-            });
+            facts.request_all(specifier.to_string(), lines.line(dynamic.span));
+        }
+    }
+
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program)
+        .semantic;
+    for (specifier, span) in reference_paths(&parsed.program) {
+        facts.request_all(specifier, lines.line(span));
+    }
+    for (specifier, span) in reference_types(&parsed.program) {
+        facts.request_types(specifier, lines.line(span));
+    }
+    for node in semantic.nodes().iter() {
+        match node.kind() {
+            AstKind::CallExpression(call) => {
+                if let Some(specifier) = required(call, &semantic) {
+                    facts.request_all(specifier.to_string(), lines.line(call.span));
+                }
+            }
+            AstKind::TSExternalModuleReference(reference) => {
+                if let Some(specifier) = reference.expression.value.as_str() {
+                    facts.request_all(specifier.to_string(), lines.line(reference.span));
+                }
+            }
+            AstKind::TSImportType(import) => {
+                if let Some(specifier) = import.source.value.as_str() {
+                    facts.request_types(specifier.to_string(), lines.line(import.span));
+                }
+            }
+            AstKind::NewExpression(new) => facts.urls.extend(module_url(new)),
+            _ => {}
         }
     }
     facts.requests.sort_by_key(|r| r.line);
+    facts.type_requests.sort_by_key(|r| r.line);
 
     for import in &record.import_entries {
         let binding = match &import.import_name {
@@ -133,7 +191,7 @@ pub fn parse_source(path: &Path, source: &str) -> anyhow::Result<ModuleFacts> {
         .iter()
         .chain(&record.indirect_export_entries)
         .chain(&record.star_export_entries);
-    let local_uses = LocalUses::new(&parsed.program, record);
+    let local_uses = LocalUses::new(&semantic, record);
     for entry in entries {
         let line = lines.line(entry.span);
         match &entry.module_request {
@@ -202,6 +260,121 @@ fn string_literal(text: &str) -> Option<&str> {
     (quote != '`' || !inner.contains("${")).then_some(inner)
 }
 
+/// `x` in `require("x")`, unless `require` is a binding of the module's own.
+fn required<'a>(call: &CallExpression<'a>, semantic: &Semantic<'a>) -> Option<&'a str> {
+    let Expression::Identifier(callee) = call.callee.get_inner_expression() else {
+        return None;
+    };
+    if callee.name != "require" {
+        return None;
+    }
+    let scoping = semantic.scoping();
+    let symbol = scoping
+        .get_reference(callee.reference_id.get()?)
+        .symbol_id();
+    // `declare const require: …` describes the global rather than shadowing it.
+    if symbol.is_some_and(|s| !scoping.symbol_flags(s).is_ambient()) {
+        return None;
+    }
+    literal(call.arguments.first()?.as_expression()?)
+}
+
+/// `./x` in `new URL("x", import.meta.url)`.
+fn module_url(new: &NewExpression<'_>) -> Option<String> {
+    let [path, base] = new.arguments.as_slice() else {
+        return None;
+    };
+    let base = base
+        .as_expression()?
+        .get_inner_expression()
+        .as_member_expression()?;
+    let is_module_url = new.callee.is_specific_id("URL")
+        && matches!(base.object(), Expression::ImportMeta(_))
+        && base.static_property_name().is_some_and(|p| p == "url");
+    let path = literal(path.as_expression()?)?;
+    (is_module_url && !is_absolute_url(path)).then(|| file_relative(path))
+}
+
+/// Whether a URL has a scheme (`https:`, `data:`) or a host (`//cdn.example`).
+fn is_absolute_url(url: &str) -> bool {
+    url.starts_with("//")
+        || url.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        })
+}
+
+/// Spells a path that is relative with or without a leading `./` as a relative
+/// import specifier.
+fn file_relative(path: &str) -> String {
+    if path.starts_with(['.', '/']) {
+        path.to_string()
+    } else {
+        format!("./{path}")
+    }
+}
+
+fn literal<'a>(expression: &Expression<'a>) -> Option<&'a str> {
+    match expression.get_inner_expression() {
+        Expression::StringLiteral(s) => s.value.as_str(),
+        Expression::TemplateLiteral(t) => t.single_quasi()?.as_str(),
+        _ => None,
+    }
+}
+
+fn reference_paths(program: &Program<'_>) -> impl Iterator<Item = (String, Span)> {
+    reference_directives(program, "path")
+        .map(|(path, span)| (file_relative(&path.replace('\\', "/")), span))
+}
+
+fn reference_types(program: &Program<'_>) -> impl Iterator<Item = (String, Span)> {
+    reference_directives(program, "types").map(|(name, span)| (name.to_string(), span))
+}
+
+/// The values of `attribute` in the `/// <reference … />` comments above the
+/// first statement; TypeScript ignores them anywhere else.
+fn reference_directives<'a>(
+    program: &Program<'a>,
+    attribute: &'static str,
+) -> impl Iterator<Item = (&'a str, Span)> {
+    let source = program.source_text;
+    let code_start = program
+        .directives
+        .first()
+        .map(GetSpan::span)
+        .or_else(|| program.body.first().map(GetSpan::span))
+        .map_or(u32::MAX, |s| s.start);
+    program
+        .comments
+        .iter()
+        .map(|c| c.span)
+        .take_while(move |span| span.start < code_start)
+        .filter_map(move |span| {
+            let attributes = source[span.start as usize..span.end as usize]
+                .strip_prefix("///")?
+                .trim_start()
+                .strip_prefix("<reference")?;
+            let (attributes, _) = attributes.rsplit_once("/>")?;
+            attribute_value(attributes, attribute).map(|value| (value, span))
+        })
+}
+
+/// `x` for `name` in ` other="y" name="x" `.
+fn attribute_value<'a>(mut attributes: &'a str, name: &str) -> Option<&'a str> {
+    loop {
+        let (key, rest) = attributes.split_once('=')?;
+        let rest = rest.trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, rest) = rest[1..].split_once(quote)?;
+        if key.trim() == name {
+            return Some(value.trim());
+        }
+        attributes = rest;
+    }
+}
+
 /// Which top-level bindings are referenced outside the export statements that
 /// export them. A reference inside its own export statement (recursion, or
 /// `export type X = z.infer<typeof X>` beside `export const X`) is not a use.
@@ -210,7 +383,7 @@ struct LocalUses {
 }
 
 impl LocalUses {
-    fn new(program: &Program<'_>, record: &ModuleRecord<'_>) -> Self {
+    fn new(semantic: &Semantic<'_>, record: &ModuleRecord<'_>) -> Self {
         let mut own_statements: HashMap<&str, Vec<Span>> = HashMap::new();
         for entry in &record.local_export_entries {
             if let ExportLocalName::Name(name) | ExportLocalName::Default(name) = &entry.local_name
@@ -222,10 +395,6 @@ impl LocalUses {
             }
         }
 
-        let semantic = SemanticBuilder::new()
-            .with_build_nodes(true)
-            .build(program)
-            .semantic;
         let scoping = semantic.scoping();
         let nodes = semantic.nodes();
 
@@ -351,5 +520,106 @@ mod tests {
         let f = facts("import source wasm from \"./mod.wasm\";\n");
         assert!(f.uses.is_empty());
         assert_eq!(f.requests[0].specifier, "./mod.wasm");
+    }
+
+    fn specifiers(requests: &[Request]) -> Vec<(&str, u32)> {
+        requests
+            .iter()
+            .map(|r| (r.specifier.as_str(), r.line))
+            .collect()
+    }
+
+    fn uses_all(facts: &ModuleFacts, specifier: &str) -> bool {
+        facts
+            .uses
+            .iter()
+            .any(|u| u.specifier == specifier && u.binding == Binding::All)
+    }
+
+    #[test]
+    fn require_calls() {
+        let source = "const a = require(\"a\");\nfunction f() { return require(`./b.cjs`).b; }\nrequire(name);\nrequire(`./${name}`);\nrequire();\nmodule.require(\"c\");\n";
+        for path in ["mod.ts", "mod.cjs", "mod.js"] {
+            let f = parse_source(Path::new(path), source).unwrap();
+            assert_eq!(specifiers(&f.requests), [("a", 1), ("./b.cjs", 2)]);
+            assert!(uses_all(&f, "./b.cjs"));
+        }
+    }
+
+    #[test]
+    fn locally_bound_require_is_ignored() {
+        for source in [
+            "function f(require) { return require(\"a\"); }\n",
+            "function require(x) {}\nrequire(\"a\");\n",
+            "const require = make();\nrequire(\"a\");\n",
+            "import { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nrequire(\"a\");\n",
+        ] {
+            let f = facts(source);
+            assert!(f.requests.iter().all(|r| r.specifier != "a"), "{source}");
+        }
+    }
+
+    #[test]
+    fn ambient_require_is_the_global() {
+        for declaration in [
+            "declare const require: any;",
+            "declare var require: any;",
+            "declare function require(id: string): any;",
+        ] {
+            let f = facts(&format!("{declaration}\nrequire(\"a\");\n"));
+            assert_eq!(specifiers(&f.requests), [("a", 2)], "{declaration}");
+        }
+    }
+
+    #[test]
+    fn import_equals_require() {
+        let f = facts(
+            "import a = require(\"a\");\nexport import b = require(\"./b.js\");\nimport c = a.c;\n",
+        );
+        assert_eq!(specifiers(&f.requests), [("a", 1), ("./b.js", 2)]);
+        assert!(uses_all(&f, "./b.js"));
+    }
+
+    #[test]
+    fn import_types() {
+        let f = facts(
+            "type A = import(\"a\").T;\ntype B = import(\"./b.js\").B<string>;\nconst c = load<typeof import(\"./c.js\")>();\n",
+        );
+        assert_eq!(specifiers(&f.type_requests), [("a", 1)]);
+        assert_eq!(specifiers(&f.requests), [("./b.js", 2), ("./c.js", 3)]);
+        assert!(uses_all(&f, "./b.js"));
+    }
+
+    #[test]
+    fn reference_directives_above_the_code() {
+        let f = facts(
+            "#!/usr/bin/env node\n// a comment\n/// <reference types=\"node\" />\n///<reference resolution-mode=\"import\" types='vite/client'/>\n/// <reference path=\"globals.d.ts\" />\n/// <reference path=\"..\\up.d.ts\" />\n/// <reference lib=\"dom\" />\n/// <reference types=\"unclosed\">\n// <reference types=\"two-slashes\" />\n/* /// <reference types=\"block\" /> */\nconst s = `\n/// <reference types=\"string\" />\n`;\n/// <reference types=\"late\" />\n",
+        );
+        assert_eq!(
+            specifiers(&f.type_requests),
+            [("node", 3), ("vite/client", 4)]
+        );
+        assert_eq!(
+            specifiers(&f.requests),
+            [("./globals.d.ts", 5), ("../up.d.ts", 6)]
+        );
+        assert!(uses_all(&f, "./globals.d.ts"));
+    }
+
+    #[test]
+    fn reference_directives_without_code_or_below_a_directive() {
+        let f = facts("/// <reference types=\"a\" />\n");
+        assert_eq!(specifiers(&f.type_requests), [("a", 1)]);
+        let f = facts("\"use strict\";\n/// <reference types=\"a\" />\nf();\n");
+        assert!(f.type_requests.is_empty());
+    }
+
+    #[test]
+    fn module_urls() {
+        let f = facts(
+            "new Worker(new URL(\"./a.ts\", import.meta.url));\nnew URL(\"b.ts\", import.meta.url);\nnew URL(`../c`, import.meta.url);\nnew URL(\".\", import.meta.url);\nnew URL(\"https://x.test/d\", import.meta.url);\nnew URL(\"//x.test/e\", import.meta.url);\nnew URL(\"data:,f\", import.meta.url);\nnew URL(\"./g.ts\", base);\nnew URL(\"./h.ts\", import.meta.env);\nnew URL(\"./i.ts\");\nnew URL(name, import.meta.url);\n",
+        );
+        assert_eq!(f.urls, ["./a.ts", "./b.ts", "../c", "."]);
+        assert!(f.requests.is_empty());
     }
 }

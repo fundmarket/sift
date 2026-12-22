@@ -23,6 +23,8 @@ The root `package.json` must have a `workspaces` array (`packages/*` style globs
 - **Unlisted dependencies** — packages imported but not declared in the importing package's manifest
 - **Unresolved imports** — relative or workspace imports that resolve to no file
 
+A module is reached through `import`/`export … from`, `import()`, `require("x")` with a literal argument (unless `require` is a local binding, such as a `createRequire` result), `import x = require("x")`, `import("x").T` in types, `/// <reference types|path="x" />` at the top of a file, and `new URL("./x", import.meta.url)`. All but the first count every export of the target as used. A `new URL` target that doesn't exist is not reported, and a declared `@types/x` satisfies `import("x").T` and `/// <reference types="x" />` without `x`.
+
 ## What counts as an entry point
 
 - `main` and `exports` in each `package.json`, mapped from compiled output back to sources via each `tsconfig*.json`'s `outDir`/`rootDir`
@@ -30,7 +32,7 @@ The root `package.json` must have a `workspaces` array (`packages/*` style globs
 - Files directly in `tests/`, `vite.config.*`, `vitest.config.*`, `tailwind.config.*` and `.d.ts` files
 - `entries` in `sift.toml`
 
-Dependencies count as used when imported, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import`/`@plugin`.
+Dependencies count as used when imported in any of those ways, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import`/`@plugin`.
 
 Imports matching `paths` in one of the package's `tsconfig*.json` files (including inherited `paths`) resolve to the aliased file. When no target exists, the import is taken for a package.
 

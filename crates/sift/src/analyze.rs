@@ -118,6 +118,19 @@ struct Module {
     package: usize,
     facts: ModuleFacts,
     targets: HashMap<String, Target>,
+    /// In the order of `facts.type_requests`.
+    type_targets: Vec<Target>,
+    url_targets: Vec<usize>,
+}
+
+impl Module {
+    /// Modules named for their types or by URL, any of whose exports may be used.
+    fn referenced(&self) -> impl Iterator<Item = usize> {
+        self.type_targets
+            .iter()
+            .filter_map(Target::module)
+            .chain(self.url_targets.iter().copied())
+    }
 }
 
 pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
@@ -144,6 +157,8 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
             package,
             facts,
             targets: HashMap::new(),
+            type_targets: Vec::new(),
+            url_targets: Vec::new(),
         });
     }
     for module in &mut modules {
@@ -161,6 +176,22 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
                     resolve(workspace, &files, &ids, &module.path, s),
                 )
             })
+            .collect();
+        module.type_targets = module
+            .facts
+            .type_requests
+            .iter()
+            .map(|r| match package_name(&r.specifier) {
+                // `types="node"` names `@types/node`, not the npm package `node`.
+                "node" => Target::Builtin,
+                _ => resolve(workspace, &files, &ids, &module.path, &r.specifier),
+            })
+            .collect();
+        module.url_targets = module
+            .facts
+            .urls
+            .iter()
+            .filter_map(|url| resolve_url(workspace, &files, &ids, &module.path, url))
             .collect();
     }
 
@@ -193,6 +224,9 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
                 Binding::Named(name) => marker.mark(target, name),
                 Binding::All => marker.mark_all(target),
             }
+        }
+        for target in module.referenced() {
+            marker.mark_all(target);
         }
     }
 
@@ -244,6 +278,7 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     report.unused_dependencies.sort();
     report.unlisted_dependencies.sort();
     report.unresolved_imports.sort();
+    report.unresolved_imports.dedup();
     Ok(report)
 }
 
@@ -265,7 +300,7 @@ fn resolve(
         let base = normalize(&from.parent().unwrap_or(Path::new("")).join(specifier));
         return match resolve_file(&base, files) {
             Some(path) => Target::Module(ids[&path]),
-            None if base.is_file() => Target::Asset,
+            None if is_asset(&base) => Target::Asset,
             None => Target::Unresolved,
         };
     }
@@ -327,6 +362,34 @@ fn resolve_alias(
     Some(target)
 }
 
+/// A file that exists but isn't a module of the workspace, including those
+/// `require` finds without an extension or through a directory.
+fn is_asset(base: &Path) -> bool {
+    base.is_file()
+        || ["json", "node"]
+            .iter()
+            .any(|ext| PathBuf::from(format!("{}.{ext}", base.display())).is_file())
+        || ["package.json", "index.json"]
+            .iter()
+            .any(|index| base.join(index).is_file())
+}
+
+/// The module a relative URL names, if any. A URL of a directory means the
+/// directory itself, not its index module.
+fn resolve_url(
+    workspace: &Workspace,
+    files: &BTreeSet<PathBuf>,
+    ids: &HashMap<PathBuf, usize>,
+    from: &Path,
+    url: &str,
+) -> Option<usize> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    if from.parent()?.join(path).is_dir() {
+        return None;
+    }
+    resolve(workspace, files, ids, from, url).module()
+}
+
 fn reachable(modules: &[Module], roots: impl Iterator<Item = usize>) -> HashSet<usize> {
     let mut seen = HashSet::new();
     let mut queue: VecDeque<usize> = roots.collect();
@@ -335,6 +398,7 @@ fn reachable(modules: &[Module], roots: impl Iterator<Item = usize>) -> HashSet<
             continue;
         }
         queue.extend(modules[m].targets.values().filter_map(Target::module));
+        queue.extend(modules[m].referenced());
     }
     seen
 }
@@ -440,6 +504,24 @@ fn dependencies(
                 }
                 _ => {}
             }
+        }
+        for (r, target) in module.facts.type_requests.iter().zip(&module.type_targets) {
+            let name = package_name(&r.specifier);
+            let types = types_package(name);
+            let is_declared = package.declared.contains(name) || package.declared.contains(&types);
+            match target {
+                Target::Package { .. } if name != package.name && !is_declared => {
+                    unlisted
+                        .entry((module.path.clone(), name.to_string()))
+                        .or_insert(r.line);
+                }
+                Target::Builtin => {
+                    used[module.package].insert("@types/node".to_string());
+                }
+                _ => {}
+            }
+            used[module.package].insert(name.to_string());
+            used[module.package].insert(types);
         }
     }
 
@@ -687,5 +769,115 @@ mod tests {
         assert_eq!(names(&report.unused_exports), ["index.ts:unused"]);
         assert_eq!(names(&report.unused_dependencies), Vec::<String>::new());
         assert_eq!(names(&report.unlisted_dependencies), Vec::<String>::new());
+    }
+
+    fn analyze_app(manifest: &str, files: &[(&str, &str)]) -> Report {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            &[
+                ("package.json", r#"{ "workspaces": ["app"] }"#),
+                ("app/package.json", manifest),
+            ],
+        );
+        write(&root.join("app"), files);
+        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        analyze(&workspace).unwrap()
+    }
+
+    #[test]
+    fn follows_every_way_of_naming_a_module() {
+        let report = analyze_app(
+            r#"{
+                "name": "app", "scripts": { "start": "node src/main.ts" },
+                "dependencies": { "cjsdep": "1", "eqdep": "1", "typedep": "1", "refdep": "1" },
+                "devDependencies": { "@types/node": "1", "@types/estree": "1", "@types/events": "1", "@types/jest": "1" }
+            }"#,
+            &[
+                (
+                    "src/main.ts",
+                    r#"/// <reference types="refdep" />
+/// <reference types="node" />
+/// <reference types="jest" />
+/// <reference types="events" />
+/// <reference path="globals.ts" />
+import e = require("eqdep");
+type T = import("typedep").T;
+type U = import("./types.js").U;
+type N = import("estree").Node;
+const c = require("cjsdep");
+const r = require("./req.cjs");
+const d = require("./data");
+new Worker(new URL("./worker.ts", import.meta.url));
+new Worker(new URL("bare-worker.js", import.meta.url));
+export const z: [T, U, N] = [e, c, r, d];
+"#,
+                ),
+                ("src/globals.ts", "export const g = 1;\n"),
+                ("src/types.ts", "export type U = 1;\n"),
+                ("src/req.cjs", "exports.a = 1;\n"),
+                ("src/data.json", "{}"),
+                ("src/worker.ts", "export const w = 1;\n"),
+                ("src/bare-worker.ts", "export const b = 1;\n"),
+            ],
+        );
+        assert_eq!(report, Report::default());
+    }
+
+    #[test]
+    fn urls_need_not_name_a_module() {
+        let report = analyze_app(
+            r#"{ "name": "app", "scripts": { "start": "node src/main.ts" } }"#,
+            &[
+                (
+                    "src/main.ts",
+                    r#"new URL(".", import.meta.url);
+new URL("./templates", import.meta.url);
+new URL("created-later.json", import.meta.url);
+new URL("https://example.com/x", import.meta.url);
+"#,
+                ),
+                ("src/index.ts", "export const i = 1;\n"),
+                ("src/templates/index.ts", "export const t = 1;\n"),
+            ],
+        );
+        let unused_files: Vec<_> = report
+            .unused_files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(unused_files, ["index.ts", "index.ts"]);
+        assert_eq!(
+            Report {
+                unused_files: vec![],
+                ..report
+            },
+            Report::default()
+        );
+    }
+
+    #[test]
+    fn names_missing_targets_once() {
+        let report = analyze_app(
+            r#"{ "name": "app", "scripts": { "start": "node src/main.ts" } }"#,
+            &[(
+                "src/main.ts",
+                r#"/// <reference types="typedep" />
+/// <reference path="gone.d.ts" />
+import { a } from "dep"; const b = require("dep"); type C = import("dep").C;
+import { d } from "./gone.js"; const e = require("./gone.js"); type F = import("./gone.js").F;
+export type T = import("typedep").T;
+"#,
+            )],
+        );
+        assert_eq!(
+            names(&report.unlisted_dependencies),
+            ["main.ts:typedep", "main.ts:dep"]
+        );
+        assert_eq!(
+            names(&report.unresolved_imports),
+            ["main.ts:./gone.d.ts", "main.ts:./gone.js"]
+        );
     }
 }
