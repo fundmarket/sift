@@ -83,13 +83,19 @@ fn star_in_key<'a>(key: &str, subpath: &'a str) -> Option<&'a str> {
 }
 
 /// What every `*` in `target` stands for in `path`. `*.ts` doesn't stand for
-/// the declaration files `*.d.ts`.
+/// the declaration files `*.d.ts`, nor `*` for a hidden file or directory unless
+/// `target` spells out the dot.
 fn star_in_target<'a>(target: &str, path: &'a str) -> Option<&'a str> {
     let start = target.find('*')?;
     let count = target.matches('*').count();
     let len = path.len().checked_sub(target.len() - count)? / count;
     let star = path.get(start..start + len)?;
-    (len > 0 && !star.ends_with(".d") && target.replace('*', star) == path).then_some(star)
+    let hidden = |path: &str| path.split('/').filter(|c| c.starts_with('.')).count();
+    (len > 0
+        && !star.ends_with(".d")
+        && hidden(path) == hidden(target)
+        && target.replace('*', star) == path)
+        .then_some(star)
 }
 
 /// Every string in a target, under any condition: which conditions apply
@@ -142,6 +148,10 @@ mod tests {
         assert_eq!(star_in_target("dist/*.js", "dist/æ.js"), Some("æ"));
         assert_eq!(star_in_target("src/*.ts", "src/a.d.ts"), None);
         assert_eq!(star_in_target("dist/x", "dist/x"), None);
+        assert_eq!(star_in_target("*.ts", ".a.ts"), None);
+        assert_eq!(star_in_target("src/*.ts", "src/a/.b/c.ts"), None);
+        assert_eq!(star_in_target(".out/*.js", ".out/a.js"), Some("a"));
+        assert_eq!(star_in_target("a*.js", "a.b.js"), Some(".b"));
     }
 
     #[test]

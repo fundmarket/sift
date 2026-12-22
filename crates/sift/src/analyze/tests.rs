@@ -881,3 +881,80 @@ fn stylesheets_load_modules_and_packages() {
     assert_eq!(bare_names(&report.unused_dependencies), ["example.com"]);
     assert_eq!(report.unresolved_imports, []);
 }
+
+fn hidden_files_report(manifest: &str, entries: &str) -> Report {
+    let dir = tempfile::tempdir().unwrap();
+    // A hidden directory above the package doesn't make its files hidden.
+    let root = dir.path().join(".worktree");
+    write_files(
+        &root,
+        &[
+            ("package.json", r#"{ "workspaces": ["app"] }"#),
+            ("app/package.json", manifest),
+            ("app/main.ts", ""),
+            ("app/unused.ts", ""),
+            (
+                "app/.storybook/main.ts",
+                "import \"sb\";\nimport \"unlisted\";\nimport \"./gone\";\nimport \"./helper\";\n",
+            ),
+            ("app/.storybook/helper.ts", "export const x = 1;\n"),
+            ("app/.storybook/other.ts", "import \"other\";\n"),
+            ("app/.storybook/env.d.ts", "import \"other\";\n"),
+            ("app/.storybook/style.css", "@import \"other\";\n"),
+            ("app/tests/.setup.ts", "import \"other\";\n"),
+            ("app/.git/hook.ts", "import \"other\";\n"),
+        ],
+    );
+    let config = toml::from_str(&format!("[package.app]\nentries = {entries}\n")).unwrap();
+    let workspace = Workspace::load(&root, &config).unwrap();
+    assert!(
+        !workspace.packages[0]
+            .files
+            .contains(&workspace.root.join("app/.git/hook.ts"))
+    );
+    analyze(&workspace).unwrap()
+}
+
+#[test]
+fn unreached_hidden_files_change_nothing() {
+    for main in [
+        r#""main": "main.ts""#,
+        r#""exports": { ".": "./main.ts", "./tests/*": "./tests/*.ts", "./any/*": "./*/main.ts" }"#,
+    ] {
+        let manifest = format!(
+            r#"{{ "name": "app", {main}, "devDependencies": {{ "sb": "1", "other": "1" }} }}"#
+        );
+        let report = hidden_files_report(&manifest, "[]");
+
+        assert_eq!(unused_files(&report), ["unused.ts"]);
+        assert_eq!(bare_names(&report.unused_dependencies), ["other", "sb"]);
+        assert_eq!(report.unlisted_dependencies, []);
+        assert_eq!(report.unresolved_imports, []);
+    }
+}
+
+#[test]
+fn reached_hidden_files_are_analyzed() {
+    for (main, entries) in [
+        (r#""main": "main.ts""#, r#"[".storybook/main.ts"]"#),
+        (
+            r#""exports": { ".": "./main.ts", "./sb": "./.storybook/main.ts" }"#,
+            "[]",
+        ),
+        (
+            r#""exports": { ".": "./main.ts", "./sb/*": "./.storybook/m*.ts" }"#,
+            "[]",
+        ),
+    ] {
+        let manifest = format!(
+            r#"{{ "name": "app", {main}, "devDependencies": {{ "sb": "1", "other": "1" }} }}"#
+        );
+        let report = hidden_files_report(&manifest, entries);
+
+        assert_eq!(unused_files(&report), ["unused.ts"], "{main}");
+        assert_eq!(names(&report.unused_exports), ["helper.ts:x"]);
+        assert_eq!(bare_names(&report.unused_dependencies), ["other"]);
+        assert_eq!(bare_names(&report.unlisted_dependencies), ["unlisted"]);
+        assert_eq!(bare_names(&report.unresolved_imports), ["./gone"]);
+    }
+}

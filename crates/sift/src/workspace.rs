@@ -169,7 +169,7 @@ impl Package {
 
         let mut implicit_uses = tsconfigs.packages;
         script_commands(root, dir, &scripts, &declared, &mut implicit_uses);
-        for file in with_extensions(&walked, &["css"]) {
+        for file in with_extensions(&walked, &["css"]).filter(|f| !is_hidden(dir, f)) {
             let text = read_text(&file)?;
             let Stylesheet { imports, modules } = Stylesheet::parse(&text);
             let packages = imports.iter().chain(&modules).filter(|s| is_bare(s));
@@ -273,6 +273,10 @@ impl Package {
         }
     }
 
+    pub fn is_hidden(&self, file: &Path) -> bool {
+        is_hidden(&self.dir, file)
+    }
+
     /// The first module among `targets`, preferring one with code over a
     /// declaration file that only describes it.
     pub fn find_module(&self, targets: &[String], files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
@@ -333,7 +337,7 @@ fn run_entries(
         }
     }
 
-    for file in files {
+    for file in files.iter().filter(|f| !is_hidden(dir, f)) {
         let relative = file.strip_prefix(dir).unwrap_or(file);
         let in_tests_root = relative.parent() == Some(Path::new("tests"));
         let is_config = relative.parent() == Some(Path::new(""))
@@ -356,6 +360,15 @@ fn run_entries(
         entries.insert(path);
     }
     Ok(entries)
+}
+
+/// Whether `file` or a directory between it and `dir` has a name starting with
+/// a dot. The tools that own such files load them by convention.
+fn is_hidden(dir: &Path, file: &Path) -> bool {
+    file.strip_prefix(dir)
+        .unwrap_or(file)
+        .iter()
+        .any(|name| name.as_encoded_bytes().starts_with(b"."))
 }
 
 pub fn is_declaration(path: &Path) -> bool {
@@ -408,8 +421,8 @@ fn attribute_values<'a>(text: &'a str, attribute: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Every file in the package except those `.gitignore` excludes, dependencies,
-/// compiled output and packages nested in it.
+/// Every file in the package except `.git`, those `.gitignore` excludes,
+/// dependencies, compiled output and packages nested in it.
 fn walk(
     dir: &Path,
     outputs: &[Output],
@@ -423,9 +436,12 @@ fn walk(
     let walker = ignore::WalkBuilder::new(dir)
         .git_global(false)
         .git_exclude(false)
+        .hidden(false)
         .ignore(false)
         .filter_entry(move |entry| {
-            entry.file_name() != "node_modules" && !skipped.contains(entry.path())
+            entry.file_name() != "node_modules"
+                && entry.file_name() != ".git"
+                && !skipped.contains(entry.path())
         })
         .build();
     let mut files = Vec::new();

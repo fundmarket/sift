@@ -213,7 +213,8 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
     let mut report = Report::default();
     for (m, module) in modules.iter().enumerate() {
         if !reachable.contains(&m) {
-            if !is_declaration(&module.path) {
+            let package = &workspace.packages[module.package];
+            if !is_declaration(&module.path) && !package.is_hidden(&module.path) {
                 report.unused_files.push(module.path.clone());
             }
             continue;

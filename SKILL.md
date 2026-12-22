@@ -17,7 +17,7 @@ sift --config other.toml  # must exist; defaults to <root>/sift.toml, if there i
 
 The root `package.json` must have a `workspaces` array of directories and globs: `packages/*`, `packages/**`, `packages/*-service`, and `!packages/legacy` to exclude a match wherever it's listed. As in npm, `*` doesn't cross a `/`, and matches without a `package.json` or in `node_modules` are skipped. A package nested in another owns its own files. Exit codes: `0` no findings, `1` findings, `2` error (message on stderr). Output is plain text, one section per kind, each line `path:line  name` relative to the root:
 
-- **Unused files** — source files no entry point reaches
+- **Unused files** — source files no entry point reaches, except hidden ones
 - **Unused exports** — exports no reachable module imports and their own module doesn't reference
 - **Unused dependencies** — `dependencies`/`devDependencies` no reachable module of that package names
 - **Unlisted dependencies** — packages imported but not declared in the importing package's manifest (`peerDependencies` and `optionalDependencies` count as declared, and are never reported as unused)
@@ -35,6 +35,8 @@ A module is reached through `import`/`export … from`, `import()`, `require("x"
 - `entries` in `sift.toml`
 
 Files named in `scripts` are not entry points: a module started by `"start": "node src/main.ts"` must be listed in `entries`.
+
+Hidden files, and files in hidden directories such as `.storybook`, are never entry points by convention or through a `*` pattern, and never reported as unused, since the tool that owns them loads them. Nothing they name counts unless they are imported, named explicitly in a manifest or listed in `entries`; from there on they are analyzed like any other module. List `.storybook/main.ts` in `entries`, for example, to count the dependencies it imports. Stylesheets among them are not read.
 
 Dependencies count as used when imported in any of those ways, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import` (also as `url(…)`), `@plugin` or `@config`.
 
