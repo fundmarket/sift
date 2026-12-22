@@ -1,8 +1,10 @@
 use crate::workspace::normalize;
 use crate::workspace::package_name;
-use crate::workspace::read_json;
 use crate::workspace::types_package;
+use anyhow::Context;
 use anyhow::bail;
+use jsonc_parser::ParseOptions;
+use jsonc_parser::parse_to_serde_value;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -78,7 +80,7 @@ fn resolve(
         bail!("{}: `extends` cycle", path.display());
     }
     stack.push(path.to_path_buf());
-    let config = read_json(path)?;
+    let config = read_jsonc(path)?;
     let config_dir = path.parent().unwrap_or(Path::new(""));
 
     let extends: Vec<&str> = match config.get("extends") {
@@ -127,6 +129,15 @@ fn resolve(
 
     stack.pop();
     Ok(resolved)
+}
+
+/// Unlike `package.json`, a tsconfig may hold comments and trailing commas, or
+/// nothing at all, which reads as `null`.
+fn read_jsonc(path: &Path) -> anyhow::Result<Value> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_to_serde_value(&text, &ParseOptions::default())
+        .with_context(|| format!("parsing {}", path.display()))
 }
 
 #[cfg(test)]
@@ -192,5 +203,50 @@ mod tests {
                 root_dir: root.to_path_buf()
             }]
         );
+    }
+
+    #[test]
+    fn comments_and_trailing_commas() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{
+                // line comment
+                "compilerOptions": {
+                    /* block comment */
+                    "outDir": "out", // https://example.com
+                    "types": ["node",],
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let configs = load(root).unwrap();
+
+        assert_eq!(configs.outputs[0].out_dir, root.join("out"));
+        assert!(configs.packages.contains("node"));
+    }
+
+    #[test]
+    fn config_without_a_value() {
+        for text in ["", "\n", "// nothing here\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("tsconfig.json"), text).unwrap();
+
+            let configs = load(dir.path()).unwrap();
+
+            assert!(configs.outputs.is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_config_is_an_error_naming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), r#"{ "compilerOptions": "#).unwrap();
+
+        let error = format!("{:#}", load(dir.path()).unwrap_err());
+
+        assert!(error.contains("tsconfig.json"), "{error}");
     }
 }

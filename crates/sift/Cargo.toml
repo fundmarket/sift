@@ -19,6 +19,7 @@ path = "src/main.rs"
 anyhow        = { workspace = true }
 clap          = { workspace = true }
 ignore        = { workspace = true }
+jsonc-parser  = { workspace = true }
 oxc_allocator = { workspace = true }
 oxc_ast       = { workspace = true }
 oxc_parser    = { workspace = true }
