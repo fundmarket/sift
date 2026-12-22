@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::config::PackageConfig;
+use crate::css::Stylesheet;
 use crate::members::package_dirs;
 use crate::quoted::quoted;
 use crate::resolve::Output;
@@ -49,8 +50,8 @@ pub struct Package {
     exports: Option<Subpaths>,
     /// `#name` specifiers the package's own modules may import.
     pub imports: Subpaths,
-    /// Modules run directly (`bin`, `index.html`, tests, tool configs, `sift.toml`
-    /// entries), whose exports nobody imports.
+    /// Modules run directly (`bin`, `index.html`, tests, tool configs, relative
+    /// CSS `@plugin`/`@config`, `sift.toml` entries), whose exports nobody imports.
     pub run_entries: BTreeSet<PathBuf>,
     pub files: BTreeSet<PathBuf>,
     /// Where `tsc` writes the sources, from the tsconfig files.
@@ -58,7 +59,7 @@ pub struct Package {
     /// Import aliases, from the tsconfig files.
     pub paths: Vec<Paths>,
     /// Packages named outside of imports: tsconfig `types`/`extends`, CSS
-    /// `@import`/`@plugin`, and commands in `scripts`.
+    /// `@import`/`@plugin`/`@config`, and commands in `scripts`.
     pub implicit_uses: BTreeSet<String>,
     pub ignore_dependencies: BTreeSet<String>,
 }
@@ -168,7 +169,19 @@ impl Package {
 
         let mut implicit_uses = tsconfigs.packages;
         script_commands(root, dir, &scripts, &declared, &mut implicit_uses);
-        css_uses(with_extensions(&walked, &["css"]), &mut implicit_uses)?;
+        for file in with_extensions(&walked, &["css"]) {
+            let text = read_text(&file)?;
+            let Stylesheet { imports, modules } = Stylesheet::parse(&text);
+            let packages = imports.iter().chain(&modules).filter(|s| is_bare(s));
+            implicit_uses.extend(packages.map(|s| package_name(s).to_string()));
+            let css_dir = file.parent().unwrap_or(dir);
+            run_entries.extend(
+                modules
+                    .iter()
+                    .filter(|s| s.starts_with('.'))
+                    .filter_map(|s| source_for_output(css_dir, s, &outputs, &files)),
+            );
+        }
 
         Ok(Self {
             name,
@@ -386,22 +399,6 @@ fn binaries(root: &Path, dir: &Path, dep: &str) -> Vec<String> {
         Some(Value::Object(bins)) => bins.keys().cloned().collect(),
         _ => vec![unscoped],
     }
-}
-
-fn css_uses(css: impl Iterator<Item = PathBuf>, uses: &mut BTreeSet<String>) -> anyhow::Result<()> {
-    for file in css {
-        let text = read_text(&file)?;
-        for at_rule in ["@import", "@plugin"] {
-            for rest in text.split(at_rule).skip(1) {
-                if let Some((spec, _)) = quoted(rest.trim_start())
-                    && is_bare(spec)
-                {
-                    uses.insert(package_name(spec).to_string());
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn attribute_values<'a>(text: &'a str, attribute: &str) -> Vec<&'a str> {

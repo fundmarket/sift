@@ -22,12 +22,13 @@ The following is an overview of the contents of this workspace. Make sure to upd
   - `src/main.rs` — argument parsing (`--root`, `--config`), report printing and exit codes (0 clean, 1 findings, 2 error)
   - `src/config.rs` — `sift.toml`: per-package `entries` and `ignore-dependencies`
   - `src/members.rs` — finds the package directories the root `workspaces` globs select
-  - `src/workspace.rs` — loads the npm workspace: packages from the root `package.json` `workspaces`, their declared dependencies, public entries (`main`/`exports`), run entries (files named in `bin`, `index.html` `src=`, `tests/*`, tool configs, declaration files, `sift.toml` entries) and packages used outside imports (scripts, CSS `@import`/`@plugin`)
+  - `src/workspace.rs` — loads the npm workspace: packages from the root `package.json` `workspaces`, their declared dependencies, public entries (`main`/`exports`), run entries (files named in `bin`, `index.html` `src=`, `tests/*`, tool configs, declaration files, modules named in CSS, `sift.toml` entries) and packages used outside imports (scripts, CSS)
   - `src/subpaths.rs` — the `exports` and `imports` maps of a `package.json`: which targets a subpath can stand for, across conditions and `*` patterns
   - `src/tsconfig.rs` — reads each package's `tsconfig*.json` (following `extends`) for `outDir`/`rootDir`, to map compiled paths back to sources, for `paths` import aliases, and for packages named by `types`/`extends`
   - `src/specifier.rs` — import specifiers: whether one is bare, the package it names, and that package's `@types`
   - `src/resolve.rs` — turns paths into files: extension substitution, index lookup, and compiled output (`Output`) back to sources
   - `src/parse.rs` — parses one module with oxc into imports, exports, re-exports and requests (including `require`, type imports, reference directives and `new URL(…, import.meta.url)`)
+  - `src/css.rs` — what a stylesheet loads: `@import`, and Tailwind CSS's `@plugin` and `@config`
   - `src/quoted.rs` — reads a quoted value at the start of a text
   - `src/analyze.rs` — resolves imports, walks the module graph from the entries and builds the `Report` (unused files, exports and dependencies; unlisted dependencies; unresolved imports)
   - `src/analyze/tests.rs` — tests of the whole analysis: a workspace on disk to its `Report`

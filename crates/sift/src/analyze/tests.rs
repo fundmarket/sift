@@ -853,3 +853,31 @@ fn shared_config_places_output_in_each_package() {
     );
     assert_eq!(report, Report::default());
 }
+
+#[test]
+fn stylesheets_load_modules_and_packages() {
+    let report = analyze_app(
+        r#"{ "name": "app", "main": "src/main.ts",
+            "dependencies": { "a": "1", "b": "1", "c": "1", "d": "1", "example.com": "1" } }"#,
+        &[
+            ("src/main.ts", "import \"./css/main.css\";\n"),
+            (
+                "src/css/main.css",
+                r#"@import url("a/x.css"); @import url(b); @plugin 'c';
+                @plugin "./plugin.js"; @plugin "../gone"; @config "../theme";
+                @import url(https://example.com/x.css); @import url(./other.css);"#,
+            ),
+            ("src/css/other.css", ""),
+            (
+                "src/css/plugin.ts",
+                "import \"d\";\nexport default 1;\nexport const x = 1;\n",
+            ),
+            ("src/theme.ts", "export default {};\n"),
+            ("src/unused.ts", ""),
+        ],
+    );
+    assert_eq!(unused_files(&report), ["unused.ts"]);
+    assert_eq!(report.unused_exports, []);
+    assert_eq!(bare_names(&report.unused_dependencies), ["example.com"]);
+    assert_eq!(report.unresolved_imports, []);
+}

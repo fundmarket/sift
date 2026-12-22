@@ -31,11 +31,12 @@ A module is reached through `import`/`export … from`, `import()`, `require("x"
 - Files named in `bin`, mapped to sources the same way
 - `src=` paths in `index.html`
 - Files directly in `tests/`, `vite.config.*`, `vitest.config.*`, `tailwind.config.*` and `.d.ts` files
+- Modules CSS files name by a relative path in Tailwind CSS's `@plugin` or `@config`
 - `entries` in `sift.toml`
 
 Files named in `scripts` are not entry points: a module started by `"start": "node src/main.ts"` must be listed in `entries`.
 
-Dependencies count as used when imported in any of those ways, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import`/`@plugin`.
+Dependencies count as used when imported in any of those ways, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import` (also as `url(…)`), `@plugin` or `@config`.
 
 Imports matching `paths` in one of the package's `tsconfig*.json` files (including inherited `paths`) resolve to the aliased file. When no target exists, the import is taken for a package.
 

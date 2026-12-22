@@ -1,13 +1,14 @@
 //! Finds unused files, exports and dependencies in an npm workspace.
 //!
 //! Every module reachable from a package entry point (`main`/`exports`/`bin`,
-//! `index.html`, `tests/*.ts`, tool configs and the `entries` in `sift.toml`)
+//! `index.html`, `tests/*.ts`, tool configs, Tailwind CSS plugins and the `entries` in `sift.toml`)
 //! is parsed; a file nothing reaches is unused, an export no reachable module
 //! imports (and its own module doesn't reference) is unused, and a declared
 //! dependency no reachable module of its package names is unused.
 
 mod analyze;
 mod config;
+mod css;
 #[cfg(test)]
 mod fixture;
 mod members;
