@@ -118,29 +118,50 @@ pub fn parse_source(path: &Path, source: &str) -> anyhow::Result<ModuleFacts> {
         bail!("{}: parse error: {first}", path.display());
     }
 
-    let lines = LineIndex::new(source);
+    let program = &parsed.program;
     let record = &parsed.module_record;
-    let mut facts = ModuleFacts::default();
-
-    for (specifier, requested) in &record.requested_modules {
-        for r in requested {
-            facts.requests.push(Request {
-                specifier: specifier.to_string(),
-                line: lines.line(r.span),
-            });
-        }
-    }
-
     let semantic = SemanticBuilder::new()
         .with_build_nodes(true)
-        .build(&parsed.program)
+        .build(program)
         .semantic;
-    for (specifier, span) in reference_paths(&parsed.program) {
+    let lines = LineIndex::new(source);
+
+    let mut facts = ModuleFacts::default();
+    facts.requests.extend(static_requests(record, &lines));
+    collect_directives(program, &lines, &mut facts);
+    collect_syntax(&semantic, &lines, &mut facts);
+    facts.requests.sort_by_key(|r| r.line);
+    facts.type_requests.sort_by_key(|r| r.line);
+    facts.uses.extend(imported_bindings(record));
+    collect_exports(record, &semantic, &lines, &mut facts);
+    Ok(facts)
+}
+
+/// The modules named by `import` and `export … from` statements.
+fn static_requests(record: &ModuleRecord<'_>, lines: &LineIndex) -> impl Iterator<Item = Request> {
+    record
+        .requested_modules
+        .iter()
+        .flat_map(|(specifier, requested)| {
+            requested.iter().map(|r| Request {
+                specifier: specifier.to_string(),
+                line: lines.line(r.span),
+            })
+        })
+}
+
+fn collect_directives(program: &Program<'_>, lines: &LineIndex, facts: &mut ModuleFacts) {
+    for (specifier, span) in reference_paths(program) {
         facts.request_all(specifier, lines.line(span));
     }
-    for (specifier, span) in reference_types(&parsed.program) {
+    for (specifier, span) in reference_types(program) {
         facts.request_types(specifier, lines.line(span));
     }
+}
+
+/// Collects the modules named by expressions, types and `import x = require()`,
+/// none of which are in the module record as static imports.
+fn collect_syntax(semantic: &Semantic<'_>, lines: &LineIndex, facts: &mut ModuleFacts) {
     for node in semantic.nodes().iter() {
         match node.kind() {
             AstKind::ImportExpression(import) => {
@@ -149,7 +170,7 @@ pub fn parse_source(path: &Path, source: &str) -> anyhow::Result<ModuleFacts> {
                 }
             }
             AstKind::CallExpression(call) => {
-                if let Some(specifier) = required(call, &semantic) {
+                if let Some(specifier) = required(call, semantic) {
                     facts.request_all(specifier.to_string(), lines.line(call.span));
                 }
             }
@@ -167,77 +188,78 @@ pub fn parse_source(path: &Path, source: &str) -> anyhow::Result<ModuleFacts> {
             _ => {}
         }
     }
-    facts.requests.sort_by_key(|r| r.line);
-    facts.type_requests.sort_by_key(|r| r.line);
+}
 
-    for import in &record.import_entries {
+/// The bindings `import` statements take from other modules.
+fn imported_bindings(record: &ModuleRecord<'_>) -> impl Iterator<Item = Use> {
+    record.import_entries.iter().filter_map(|import| {
         let binding = match &import.import_name {
             ImportImportName::Name(name) => Binding::Named(name.name.to_string()),
             ImportImportName::Default(_) => Binding::Named("default".to_string()),
             ImportImportName::NamespaceObject => Binding::All,
             // A source phase import binds the module's source, not its exports.
-            ImportImportName::Source(_) => continue,
+            ImportImportName::Source(_) => return None,
         };
-        facts.uses.push(Use {
+        Some(Use {
             specifier: import.module_request.name.to_string(),
             binding,
-        });
-    }
+        })
+    })
+}
 
+fn collect_exports(
+    record: &ModuleRecord<'_>,
+    semantic: &Semantic<'_>,
+    lines: &LineIndex,
+    facts: &mut ModuleFacts,
+) {
     let entries = record
         .local_export_entries
         .iter()
         .chain(&record.indirect_export_entries)
         .chain(&record.star_export_entries);
-    let local_uses = LocalUses::new(&semantic, record);
+    let local_uses = LocalUses::new(semantic, record);
     for entry in entries {
         let line = lines.line(entry.span);
         match &entry.module_request {
-            None => {
-                let Some(name) = export_name(entry) else {
-                    continue;
-                };
-                let used_in_file = entry
-                    .local_name
-                    .name()
-                    .is_some_and(|local| local_uses.is_used(local.as_str()));
-                facts.exports.push(Export {
-                    name,
-                    line,
-                    used_in_file,
-                });
-            }
+            None => facts.exports.extend(local_export(entry, line, &local_uses)),
             Some(request) => {
                 let specifier = request.name.to_string();
-                match &entry.import_name {
-                    ExportImportName::AllButDefault => facts.stars.push(specifier),
-                    ExportImportName::All => {
-                        if let Some(name) = export_name(entry) {
-                            facts.reexports.push(ReExport {
-                                name,
-                                specifier,
-                                binding: Binding::All,
-                                line,
-                            });
-                        }
-                    }
-                    ExportImportName::Name(imported) => {
-                        if let Some(name) = export_name(entry) {
-                            facts.reexports.push(ReExport {
-                                name,
-                                specifier,
-                                binding: Binding::Named(imported.name.to_string()),
-                                line,
-                            });
-                        }
-                    }
-                    ExportImportName::Source(_) | ExportImportName::Null => {}
+                if matches!(entry.import_name, ExportImportName::AllButDefault) {
+                    facts.stars.push(specifier);
+                } else {
+                    facts.reexports.extend(reexport(entry, specifier, line));
                 }
             }
         }
     }
+}
 
-    Ok(facts)
+fn local_export(entry: &ExportEntry<'_>, line: u32, local_uses: &LocalUses) -> Option<Export> {
+    Some(Export {
+        name: export_name(entry)?,
+        line,
+        used_in_file: entry
+            .local_name
+            .name()
+            .is_some_and(|local| local_uses.is_used(local.as_str())),
+    })
+}
+
+fn reexport(entry: &ExportEntry<'_>, specifier: String, line: u32) -> Option<ReExport> {
+    let binding = match &entry.import_name {
+        ExportImportName::Name(imported) => Binding::Named(imported.name.to_string()),
+        ExportImportName::All => Binding::All,
+        ExportImportName::AllButDefault | ExportImportName::Source(_) | ExportImportName::Null => {
+            return None;
+        }
+    };
+    Some(ReExport {
+        name: export_name(entry)?,
+        specifier,
+        binding,
+        line,
+    })
 }
 
 fn export_name(entry: &ExportEntry<'_>) -> Option<String> {
