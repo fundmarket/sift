@@ -74,37 +74,39 @@ fn write_report(
     workspace: &Workspace,
     report: &Report,
 ) -> std::io::Result<()> {
-    if !report.unused_files.is_empty() {
-        writeln!(out, "Unused files ({})", report.unused_files.len())?;
-        for file in &report.unused_files {
-            writeln!(out, "  {}", workspace.relative(file).display())?;
+    let files = report
+        .unused_files
+        .iter()
+        .map(|file| workspace.relative(file).display().to_string())
+        .collect();
+    let located = |items: &[Located]| {
+        items
+            .iter()
+            .map(|item| {
+                let path = workspace.relative(&item.path).display();
+                format!("{path}:{}  {}", item.line, item.name)
+            })
+            .collect()
+    };
+    let sections: [(&str, Vec<String>); 5] = [
+        ("Unused files", files),
+        ("Unused exports", located(&report.unused_exports)),
+        ("Unused dependencies", located(&report.unused_dependencies)),
+        (
+            "Unlisted dependencies",
+            located(&report.unlisted_dependencies),
+        ),
+        ("Unresolved imports", located(&report.unresolved_imports)),
+    ];
+    for (title, lines) in sections {
+        if lines.is_empty() {
+            continue;
+        }
+        writeln!(out, "{title} ({})", lines.len())?;
+        for line in lines {
+            writeln!(out, "  {line}")?;
         }
         writeln!(out)?;
     }
-    for (title, items) in [
-        ("Unused exports", &report.unused_exports),
-        ("Unused dependencies", &report.unused_dependencies),
-        ("Unlisted dependencies", &report.unlisted_dependencies),
-        ("Unresolved imports", &report.unresolved_imports),
-    ] {
-        write_section(out, workspace, title, items)?;
-    }
     out.flush()
-}
-
-fn write_section(
-    out: &mut impl Write,
-    workspace: &Workspace,
-    title: &str,
-    items: &[Located],
-) -> std::io::Result<()> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    writeln!(out, "{title} ({})", items.len())?;
-    for item in items {
-        let path = workspace.relative(&item.path).display();
-        writeln!(out, "  {path}:{}  {}", item.line, item.name)?;
-    }
-    writeln!(out)
 }
