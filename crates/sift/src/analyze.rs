@@ -598,7 +598,8 @@ mod tests {
             ],
         );
 
-        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let config = toml::from_str("[package.app]\nentries = [\"src/main.ts\"]\n").unwrap();
+        let workspace = Workspace::load(root, &config).unwrap();
         let report = analyze(&workspace).unwrap();
 
         let unused_files: Vec<_> = report
@@ -652,7 +653,7 @@ mod tests {
                     "packages/app/package.json",
                     r#"{
                         "name": "app",
-                        "scripts": { "start": "node src/main.ts" },
+                        "main": "src/main.ts",
                         "dependencies": { "react": "19" }
                     }"#,
                 ),
@@ -739,7 +740,8 @@ mod tests {
             ],
         );
         write(&root.join("app"), files);
-        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let config = toml::from_str("[package.app]\nentries = [\"src/main.ts\"]\n").unwrap();
+        let workspace = Workspace::load(root, &config).unwrap();
         analyze(&workspace).unwrap()
     }
 
@@ -747,7 +749,7 @@ mod tests {
     fn follows_every_way_of_naming_a_module() {
         let report = analyze_app(
             r#"{
-                "name": "app", "scripts": { "start": "node src/main.ts" },
+                "name": "app",
                 "dependencies": { "cjsdep": "1", "eqdep": "1", "typedep": "1", "refdep": "1" },
                 "devDependencies": { "@types/node": "1", "@types/estree": "1", "@types/events": "1", "@types/jest": "1" }
             }"#,
@@ -785,7 +787,7 @@ export const z: [T, U, N] = [e, c, r, d];
     #[test]
     fn urls_need_not_name_a_module() {
         let report = analyze_app(
-            r#"{ "name": "app", "scripts": { "start": "node src/main.ts" } }"#,
+            r#"{ "name": "app" }"#,
             &[
                 (
                     "src/main.ts",
@@ -817,7 +819,7 @@ new URL("https://example.com/x", import.meta.url);
     #[test]
     fn names_missing_targets_once() {
         let report = analyze_app(
-            r#"{ "name": "app", "scripts": { "start": "node src/main.ts" } }"#,
+            r#"{ "name": "app" }"#,
             &[(
                 "src/main.ts",
                 r#"/// <reference types="typedep" />
@@ -978,5 +980,45 @@ export type T = import("typedep").T;
                 .iter()
                 .all(|d| d.path == outer.join("package.json"))
         );
+    }
+
+    #[test]
+    fn scripts_name_dependencies_but_not_entry_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            &[
+                ("package.json", r#"{ "workspaces": ["app"] }"#),
+                (
+                    "app/package.json",
+                    r#"{
+                "name": "app", "main": "dist/index.js",
+                "scripts": {
+                    "build": "rm -rf dist && tsc",
+                    "lint": "eslint src",
+                    "start": "node --import tsx ./src/main.ts"
+                },
+                "devDependencies": { "eslint": "9", "tsx": "4" }
+            }"#,
+                ),
+                (
+                    "app/tsconfig.json",
+                    r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src" } }"#,
+                ),
+                ("app/src/index.ts", "export const unused = 1;\n"),
+                ("app/src/main.ts", "console.log(1);\n"),
+            ],
+        );
+
+        let workspace = Workspace::load(root, &Config::default()).unwrap();
+        let report = analyze(&workspace).unwrap();
+
+        assert_eq!(
+            report.unused_files,
+            [workspace.root.join("app/src/main.ts")]
+        );
+        assert_eq!(names(&report.unused_exports), ["index.ts:unused"]);
+        assert!(report.unused_dependencies.is_empty());
     }
 }

@@ -36,8 +36,8 @@ pub struct Package {
     pub allowed: BTreeSet<String>,
     /// Modules other packages import this package through, by subpath (`"."`, `"./admin"`).
     pub public_entries: BTreeMap<String, PathBuf>,
-    /// Modules run directly (scripts, `index.html`, tests, tool configs), whose
-    /// exports nobody imports.
+    /// Modules run directly (`index.html`, tests, tool configs, `sift.toml`
+    /// entries), whose exports nobody imports.
     pub run_entries: BTreeSet<PathBuf>,
     pub files: Vec<PathBuf>,
     /// Where `tsc` writes the sources, from the tsconfig files.
@@ -137,7 +137,7 @@ impl Package {
                     .map(str::to_string)
                     .collect()
             });
-        let run_entries = run_entries(dir, &scripts, &files, &package_config, resolve_path)?;
+        let run_entries = run_entries(dir, &files, &package_config, resolve_path)?;
 
         let mut implicit_uses = tsconfigs.packages;
         script_commands(root, dir, &scripts, &declared, &mut implicit_uses);
@@ -216,7 +216,7 @@ fn export_target(target: &Value) -> Option<&str> {
     }
 }
 
-/// The source behind a path in a manifest or a script, which often names the
+/// The source behind a path in a manifest or `index.html`, which often names the
 /// compiled output (`dist/x.js`) rather than the source (`src/x.ts`).
 fn source_for_output(
     dir: &Path,
@@ -230,7 +230,7 @@ fn source_for_output(
         .find_map(|candidate| resolve_file(&candidate, files))
 }
 
-/// A file path as written in an import or a script, with TypeScript's
+/// A file path as written in an import or an entry, with TypeScript's
 /// extension substitution (`./x.js` for `./x.ts`) and index lookup.
 pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
     let base_str = base.to_string_lossy();
@@ -257,19 +257,12 @@ pub fn resolve_file(base: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
 
 fn run_entries(
     dir: &Path,
-    scripts: &[String],
     files: &[PathBuf],
     config: &PackageConfig,
     resolve_path: impl Fn(&str) -> Option<PathBuf>,
 ) -> anyhow::Result<BTreeSet<PathBuf>> {
     let file_set: BTreeSet<PathBuf> = files.iter().cloned().collect();
     let mut entries = BTreeSet::new();
-
-    for token in scripts.iter().flat_map(|s| tokens(s)) {
-        if let Some(path) = resolve_path(token) {
-            entries.insert(path);
-        }
-    }
 
     let html = dir.join("index.html");
     if html.is_file() {

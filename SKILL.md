@@ -28,9 +28,11 @@ A module is reached through `import`/`export … from`, `import()`, `require("x"
 ## What counts as an entry point
 
 - `main` and `exports` in each `package.json`, mapped from compiled output back to sources via each `tsconfig*.json`'s `outDir`/`rootDir`
-- Files named in `scripts`, and `src=` paths in `index.html`
+- `src=` paths in `index.html`
 - Files directly in `tests/`, `vite.config.*`, `vitest.config.*`, `tailwind.config.*` and `.d.ts` files
 - `entries` in `sift.toml`
+
+Files named in `scripts` are not entry points: a module started by `"start": "node src/main.ts"` must be listed in `entries`.
 
 Dependencies count as used when imported in any of those ways, run from `scripts` (by name or by one of their `bin`s), named in tsconfig `types`/`extends`, or referenced by CSS `@import`/`@plugin`.
 
@@ -40,12 +42,12 @@ Node.js builtins must be imported with the `node:` prefix (`node:fs`). A bare `f
 
 ## Handling findings
 
-Before deleting something sift reports, check whether it's started some way sift can't see (a deploy config, a Dockerfile, a cron job). If it is, add it to `sift.toml` rather than deleting it:
+Before deleting something sift reports, check whether it's started some way sift can't see (`scripts`, a deploy config, a Dockerfile, a cron job). If it is, add it to `sift.toml` rather than deleting it:
 
 ```toml
 [package."@scope/name"]   # the package's `name` from package.json
-entries             = ["src/commands/job.ts"]  # relative to the package
-ignore-dependencies = ["pino-pretty"]          # loaded without an import
+entries             = ["src/main.ts", "src/commands/job.ts"]  # relative to the package
+ignore-dependencies = ["pino-pretty"]                         # loaded without an import
 ```
 
 Unknown keys and package names not in the workspace are errors, as are `entries` that don't exist. Re-run `sift` after each change; removing an unused file can make further files and exports unused.

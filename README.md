@@ -27,11 +27,11 @@ Run `mise run release` on an up-to-date, clean `main`. It tags `HEAD` as `v(N+1)
 
 Run `sift` in the workspace root (the directory holding the root `package.json`), or pass `--root <dir>`. It exits with 0 when there are no findings, 1 when there are, and 2 on errors.
 
-Entry points no manifest names, such as modules started by a deploy, go in `sift.toml` in the workspace root:
+Modules that are run directly, by `scripts` in a `package.json` or by a deploy, are entry points only when listed in `sift.toml` in the workspace root:
 
 ```toml
 [package.my-worker]
-entries             = ["src/commands/cleanup.ts"]
+entries             = ["src/main.ts", "src/commands/cleanup.ts"]
 ignore-dependencies = ["pino-pretty"]
 ```
 
