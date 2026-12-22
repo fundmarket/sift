@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 /// Conditions tried before any other.
 const PREFERRED_CONDITIONS: &[&str] = &["types", "import", "default", "require"];
 
-/// The `exports` field of a manifest: subpath, or pattern with a `*`, → target.
+/// The `exports` or `imports` field of a manifest: subpath, or pattern with a
+/// `*`, → target.
 #[derive(Debug, Default)]
 pub struct Subpaths {
     targets: BTreeMap<String, Value>,
@@ -22,6 +23,13 @@ impl Subpaths {
             target => BTreeMap::from([(".".to_string(), target.clone())]),
         };
         Some(Self { targets })
+    }
+
+    pub fn from_imports(imports: Option<&Value>) -> Self {
+        let targets = imports
+            .and_then(Value::as_object)
+            .map_or_default(|map| map.clone().into_iter().collect());
+        Self { targets }
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
@@ -247,6 +255,56 @@ mod tests {
             &[("packages/a/src/internal/secret.ts", "export const s = 1;\n")],
         );
         assert_eq!(names(&report.unused_exports), ["s"]);
+    }
+
+    #[test]
+    fn subpath_imports() {
+        let report = report(
+            r##"{
+                "name": "a",
+                "main": "dist/index.js",
+                "dependencies": { "native": "1", "patterned": "1", "unused": "1" },
+                "devDependencies": { "@types/node": "24" },
+                "imports": {
+                    "#util": "./src/util.ts",
+                    "#compiled": { "types": "./dist/compiled.d.ts", "default": "./dist/compiled.js" },
+                    "#lib/*": "./src/lib/*.ts",
+                    "#lib/private/*": null,
+                    "#dep": { "node": "native", "default": "./src/polyfill.ts" },
+                    "#pkg/*": "patterned/*",
+                    "#fs": "node:fs",
+                    "#undeclared": "undeclared",
+                    "#styles": "./src/styles.css",
+                    "#gone": "./src/gone.ts",
+                    "#loop": "#loop"
+                }
+            }"##,
+            "",
+            &[
+                (
+                    "packages/a/src/index.ts",
+                    "import { u } from \"#util\";\nimport \"#compiled\";\nimport \"#lib/a/b\";\nimport \"#lib/private/c\";\nimport \"#dep\";\nimport \"#pkg/x\";\nimport \"#fs\";\nimport \"#undeclared\";\nimport \"#styles\";\nimport \"#gone\";\nimport \"#loop\";\nimport \"#nope\";\nimport \"./raw.js#fragment\";\nimport \"./raw.js?raw\";\nu;\n",
+                ),
+                (
+                    "packages/a/src/util.ts",
+                    "export const u = 1;\nexport const v = 1;\n",
+                ),
+                ("packages/a/src/compiled.ts", ""),
+                ("packages/a/src/lib/a/b.ts", ""),
+                ("packages/a/src/lib/private/c.ts", ""),
+                ("packages/a/src/polyfill.ts", ""),
+                ("packages/a/src/raw.ts", ""),
+                ("packages/a/src/styles.css", ""),
+            ],
+        );
+        assert_eq!(unused_files(&report), ["c.ts"]);
+        assert_eq!(names(&report.unused_exports), ["v"]);
+        assert_eq!(names(&report.unlisted_dependencies), ["undeclared"]);
+        assert_eq!(
+            names(&report.unresolved_imports),
+            ["#lib/private/c", "#gone", "#loop", "#nope"]
+        );
+        assert_eq!(names(&report.unused_dependencies), ["unused", "a"]);
     }
 
     #[test]

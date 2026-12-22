@@ -50,6 +50,8 @@ enum Target {
         name: String,
         module: Option<usize>,
     },
+    /// A `#name` import, whose conditions can name a module as well as packages.
+    Conditional(Vec<Target>),
     /// A Node.js module, named with the `node:` prefix.
     Builtin,
     /// Any other URL-like specifier (`virtual:`, `data:`, `https:`).
@@ -61,11 +63,27 @@ enum Target {
 impl Target {
     fn module(&self) -> Option<usize> {
         match self {
+            Self::Conditional(targets) => targets.iter().find_map(Self::module),
             Self::Module(m)
             | Self::Package {
                 module: Some(m), ..
             } => Some(*m),
             _ => None,
+        }
+    }
+
+    fn is_unresolved(&self) -> bool {
+        match self {
+            Self::Conditional(targets) => targets.iter().all(Self::is_unresolved),
+            Self::Unresolved => true,
+            _ => false,
+        }
+    }
+
+    fn alternatives(&self) -> &[Self] {
+        match self {
+            Self::Conditional(targets) => targets,
+            target => std::slice::from_ref(target),
         }
     }
 }
@@ -195,8 +213,14 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
             }
             continue;
         }
-        for r in &module.facts.requests {
-            if matches!(module.targets.get(&r.specifier), Some(Target::Unresolved)) {
+        let requests = module
+            .facts
+            .requests
+            .iter()
+            .filter_map(|r| Some((r, module.targets.get(&r.specifier)?)));
+        let type_requests = module.facts.type_requests.iter().zip(&module.type_targets);
+        for (r, target) in requests.chain(type_requests) {
+            if target.is_unresolved() {
                 report.unresolved_imports.push(Located {
                     path: module.path.clone(),
                     line: r.line,
@@ -249,7 +273,7 @@ fn resolve(
     if let Some(target) = resolve_alias(workspace, files, ids, from, specifier) {
         return target;
     }
-    let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    let specifier = without_query(specifier);
     if specifier.starts_with("node:") {
         return Target::Builtin;
     }
@@ -260,6 +284,9 @@ fn resolve(
             None if is_asset(&base) => Target::Asset,
             None => Target::Unresolved,
         };
+    }
+    if specifier.starts_with('#') {
+        return resolve_subpath_import(workspace, files, ids, from, specifier);
     }
     if !is_bare(specifier) {
         return Target::External;
@@ -278,6 +305,17 @@ fn resolve(
     }
 }
 
+/// Drops the query and fragment. A leading `#` marks a subpath import or an
+/// alias, not a fragment.
+fn without_query(specifier: &str) -> &str {
+    let end = specifier
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| matches!(c, '?' | '#'))
+        .map_or(specifier.len(), |(i, _)| i);
+    &specifier[..end]
+}
+
 /// Resolves a specifier through the `paths` of the importing package's tsconfig
 /// files. Which config covers a module is unknown, so each is tried in turn.
 fn resolve_alias(
@@ -290,24 +328,19 @@ fn resolve_alias(
     if specifier.starts_with('.') {
         return None;
     }
-    // A leading `#` is part of an alias, not the start of a fragment.
-    let end = specifier
-        .char_indices()
-        .skip(1)
-        .find(|(_, c)| matches!(c, '?' | '#'))
-        .map_or(specifier.len(), |(i, _)| i);
+    let specifier = without_query(specifier);
     let package = &workspace.packages[workspace.package_of(from)?];
     let target = package
         .paths
         .iter()
-        .flat_map(|paths| paths.candidates(&specifier[..end]))
+        .flat_map(|paths| paths.candidates(specifier))
         // An alias into `node_modules` only picks a dependency's types.
         .filter(|path| !path.components().any(|c| c.as_os_str() == "node_modules"))
         .find_map(|path| match workspace.module_at(&path, files) {
             Some(module) => Some(Target::Module(ids[&module])),
             None => path.is_file().then_some(Target::Asset),
         })?;
-    let name = package_name(&specifier[..end]);
+    let name = package_name(specifier);
     if package.declared.contains(name) {
         // The alias only redirects type checking; at run time the import still
         // loads the declared package.
@@ -345,6 +378,35 @@ fn resolve_url(
         return None;
     }
     resolve(workspace, files, ids, from, url).module()
+}
+
+/// `#name`, through the `imports` of the package `from` is in.
+fn resolve_subpath_import(
+    workspace: &Workspace,
+    files: &BTreeSet<PathBuf>,
+    ids: &HashMap<PathBuf, usize>,
+    from: &Path,
+    specifier: &str,
+) -> Target {
+    let Some(package) = workspace.package_of(from).map(|p| &workspace.packages[p]) else {
+        return Target::Unresolved;
+    };
+    let (paths, specifiers): (Vec<String>, Vec<String>) = package
+        .imports
+        .targets(specifier)
+        .into_iter()
+        .partition(|t| t.starts_with('.'));
+    let own = match package.find_module(&paths, files) {
+        Some(path) => Target::Module(ids[&path]),
+        None if package.has_file(&paths) => Target::Asset,
+        None => Target::Unresolved,
+    };
+    let others = specifiers
+        .iter()
+        // A target can't be another subpath import.
+        .filter(|s| !s.starts_with('#'))
+        .map(|s| resolve(workspace, files, ids, from, s));
+    Target::Conditional(std::iter::once(own).chain(others).collect())
 }
 
 fn reachable(modules: &[Module], roots: impl Iterator<Item = usize>) -> HashSet<usize> {
@@ -446,39 +508,49 @@ fn dependencies(
         let module = &modules[m];
         let package = &workspace.packages[module.package];
         for r in &module.facts.requests {
-            match module.targets.get(&r.specifier) {
-                Some(Target::Package { name, .. }) => {
-                    used[module.package].insert(name.clone());
-                    used[module.package].insert(types_package(name));
-                    if name != &package.name && !package.allowed.contains(name) {
-                        unlisted
-                            .entry((module.path.clone(), name.clone()))
-                            .or_insert(r.line);
+            let targets = module
+                .targets
+                .get(&r.specifier)
+                .map_or(&[][..], Target::alternatives);
+            for target in targets {
+                match target {
+                    Target::Package { name, .. } => {
+                        used[module.package].insert(name.clone());
+                        used[module.package].insert(types_package(name));
+                        if name != &package.name && !package.allowed.contains(name) {
+                            unlisted
+                                .entry((module.path.clone(), name.clone()))
+                                .or_insert(r.line);
+                        }
                     }
+                    Target::Builtin => {
+                        used[module.package].insert("@types/node".to_string());
+                    }
+                    _ => {}
                 }
-                Some(Target::Builtin) => {
-                    used[module.package].insert("@types/node".to_string());
-                }
-                _ => {}
             }
         }
         for (r, target) in module.facts.type_requests.iter().zip(&module.type_targets) {
-            let name = package_name(&r.specifier);
-            let types = types_package(name);
-            let is_declared = package.allowed.contains(name) || package.allowed.contains(&types);
-            match target {
-                Target::Package { .. } if name != package.name && !is_declared => {
-                    unlisted
-                        .entry((module.path.clone(), name.to_string()))
-                        .or_insert(r.line);
+            for target in target.alternatives() {
+                match target {
+                    Target::Package { name, .. } => {
+                        let types = types_package(name);
+                        let is_declared =
+                            package.allowed.contains(name) || package.allowed.contains(&types);
+                        if name != &package.name && !is_declared {
+                            unlisted
+                                .entry((module.path.clone(), name.clone()))
+                                .or_insert(r.line);
+                        }
+                        used[module.package].insert(name.clone());
+                        used[module.package].insert(types);
+                    }
+                    Target::Builtin => {
+                        used[module.package].insert("@types/node".to_string());
+                    }
+                    _ => {}
                 }
-                Target::Builtin => {
-                    used[module.package].insert("@types/node".to_string());
-                }
-                _ => {}
             }
-            used[module.package].insert(name.to_string());
-            used[module.package].insert(types);
         }
     }
 
@@ -1019,6 +1091,32 @@ export type T = import("typedep").T;
             [workspace.root.join("app/src/main.ts")]
         );
         assert_eq!(names(&report.unused_exports), ["index.ts:unused"]);
+        assert!(report.unused_dependencies.is_empty());
+    }
+
+    #[test]
+    fn type_imports_follow_the_imports_field() {
+        let report = analyze_app(
+            r##"{
+                "name": "app",
+                "dependencies": { "dep": "1" },
+                "imports": { "#types": "./src/types.ts", "#dep": "dep", "#zod": "zod" }
+            }"##,
+            &[
+                (
+                    "src/main.ts",
+                    r##"export type A = import("#types").A;
+export type D = import("#dep").D;
+export type Z = import("#zod").Z;
+export type N = import("#nope").N;
+"##,
+                ),
+                ("src/types.ts", "export type A = 1;\n"),
+            ],
+        );
+        assert_eq!(names(&report.unlisted_dependencies), ["main.ts:zod"]);
+        assert_eq!(names(&report.unresolved_imports), ["main.ts:#nope"]);
+        assert!(report.unused_files.is_empty());
         assert!(report.unused_dependencies.is_empty());
     }
 }

@@ -36,6 +36,8 @@ pub struct Package {
     pub allowed: BTreeSet<String>,
     main: Option<String>,
     exports: Option<Subpaths>,
+    /// `#name` specifiers the package's own modules may import.
+    pub imports: Subpaths,
     /// Modules other packages import this package through.
     pub public_entries: BTreeSet<PathBuf>,
     /// Modules run directly (`index.html`, tests, tool configs, `sift.toml`
@@ -134,6 +136,7 @@ impl Package {
             .and_then(Value::as_str)
             .map(str::to_string);
         let exports = Subpaths::from_exports(manifest.get("exports"));
+        let imports = Subpaths::from_imports(manifest.get("imports"));
         let scripts: Vec<String> = manifest
             .get("scripts")
             .and_then(Value::as_object)
@@ -157,6 +160,7 @@ impl Package {
             allowed,
             main,
             exports,
+            imports,
             public_entries: BTreeSet::new(),
             run_entries,
             files,
@@ -240,7 +244,7 @@ impl Package {
 
     /// The first module among `targets`, preferring one with code over a
     /// declaration file that only describes it.
-    fn find_module(&self, targets: &[String], files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    pub fn find_module(&self, targets: &[String], files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
         let modules: Vec<PathBuf> = targets
             .iter()
             .filter_map(|t| source_for_output(&self.dir, t, &self.outputs, files))
@@ -250,6 +254,15 @@ impl Package {
             .find(|m| !is_declaration(m))
             .or(modules.first())
             .cloned()
+    }
+
+    /// Whether any of `targets` names an existing file, be it a stylesheet,
+    /// data or compiled output without a source.
+    pub fn has_file(&self, targets: &[String]) -> bool {
+        targets
+            .iter()
+            .flat_map(|t| candidates(&self.dir, t, &self.outputs))
+            .any(|path| path.is_file())
     }
 }
 
@@ -269,10 +282,16 @@ fn source_for_output(
     outputs: &[Output],
     files: &BTreeSet<PathBuf>,
 ) -> Option<PathBuf> {
+    candidates(dir, path, outputs)
+        .iter()
+        .find_map(|candidate| resolve_file(candidate, files))
+}
+
+/// `path` itself and where its sources would be if it is compiled output.
+fn candidates(dir: &Path, path: &str, outputs: &[Output]) -> Vec<PathBuf> {
     let path = normalize(&dir.join(path));
-    std::iter::once(path.clone())
-        .chain(outputs.iter().filter_map(|o| o.source_of(&path)))
-        .find_map(|candidate| resolve_file(&candidate, files))
+    let sources: Vec<PathBuf> = outputs.iter().filter_map(|o| o.source_of(&path)).collect();
+    std::iter::once(path).chain(sources).collect()
 }
 
 /// A file path as written in an import or an entry, with TypeScript's
