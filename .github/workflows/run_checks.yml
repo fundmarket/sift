@@ -38,6 +38,9 @@ jobs:
       - name: Run cargo fmt
         run: cargo +nightly fmt -v --all -- --check
 
+      - name: Run taplo fmt
+        run: taplo fmt --check
+
       - name: Run cargo deny check
         run: cargo deny check bans licenses sources
 
