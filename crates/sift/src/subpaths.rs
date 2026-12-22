@@ -15,7 +15,10 @@ impl Subpaths {
     pub fn from_exports(exports: Option<&Value>) -> Option<Self> {
         let targets = match exports? {
             Value::Null => return None,
-            Value::Object(map) => map.clone().into_iter().collect(),
+            // Without subpath keys, the object holds the conditions of the root.
+            Value::Object(map) if map.keys().any(|k| k.starts_with('.')) => {
+                map.clone().into_iter().collect()
+            }
             target => BTreeMap::from([(".".to_string(), target.clone())]),
         };
         Some(Self { targets })
@@ -129,6 +132,23 @@ mod tests {
         );
         assert_eq!(unused_files(&report), Vec::<&str>::new());
         assert_eq!(names(&report.unused_exports), ["y"]);
+    }
+
+    #[test]
+    fn root_exports_without_subpaths() {
+        for exports in [
+            r#""./src/index.ts""#,
+            r#"["./src/index.ts"]"#,
+            r#"{ "import": "./src/index.ts" }"#,
+            r#"{ "worker": { "custom": "./src/index.ts" } }"#,
+        ] {
+            let report = report(
+                &format!(r#"{{ "name": "a", "exports": {exports} }}"#),
+                "import { x } from \"a\";\nx;\n",
+                &[("packages/a/src/index.ts", "export const x = 1;\n")],
+            );
+            assert_eq!(report, Report::default(), "{exports}");
+        }
     }
 
     #[test]
