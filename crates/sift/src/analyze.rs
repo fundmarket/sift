@@ -5,6 +5,7 @@ use self::resolver::Target;
 use self::resolver::Targets;
 use crate::parse::Binding;
 use crate::parse::ModuleFacts;
+use crate::parse::Request;
 use crate::parse::parse_file;
 use crate::specifier::package_name;
 use crate::specifier::types_package;
@@ -67,6 +68,19 @@ impl Module {
     /// The modules every export but the default is re-exported from.
     fn stars(&self) -> impl Iterator<Item = usize> {
         self.facts.stars.iter().flat_map(|s| self.modules(s))
+    }
+
+    /// `facts.requests`, each with what it resolves to.
+    fn requests(&self) -> impl Iterator<Item = (&Request, &Targets)> {
+        self.facts
+            .requests
+            .iter()
+            .filter_map(|r| Some((r, self.targets.get(&r.specifier)?)))
+    }
+
+    /// `facts.type_requests`, each with what it resolves to.
+    fn type_requests(&self) -> impl Iterator<Item = (&Request, &Targets)> {
+        self.facts.type_requests.iter().zip(&self.type_targets)
     }
 
     /// Modules named for their types or by URL, any of whose exports may be used.
@@ -163,14 +177,8 @@ pub fn analyze(workspace: &Workspace) -> anyhow::Result<Report> {
             }
             continue;
         }
-        let requests = module
-            .facts
-            .requests
-            .iter()
-            .filter_map(|r| Some((r, module.targets.get(&r.specifier)?)));
-        let type_requests = module.facts.type_requests.iter().zip(&module.type_targets);
-        for (r, target) in requests.chain(type_requests) {
-            if target.is_unresolved() {
+        for (r, targets) in module.requests().chain(module.type_requests()) {
+            if targets.is_unresolved() {
                 report.unresolved_imports.push(Located {
                     path: module.path.clone(),
                     line: r.line,
@@ -304,45 +312,30 @@ fn dependencies(
     for &m in reachable {
         let module = &modules[m];
         let package = &workspace.packages[module.package];
-        for r in &module.facts.requests {
-            let targets = module.targets.get(&r.specifier);
-            for target in targets.into_iter().flat_map(Targets::iter) {
-                match target {
-                    Target::Package { name, .. } => {
-                        used[module.package].insert(name.clone());
-                        used[module.package].insert(types_package(name));
-                        if name != &package.name && !package.allowed.contains(name) {
-                            unlisted
-                                .entry((module.path.clone(), name.clone()))
-                                .or_insert(r.line);
-                        }
-                    }
-                    Target::Builtin => {
-                        used[module.package].insert("@types/node".to_string());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (r, target) in module.facts.type_requests.iter().zip(&module.type_targets) {
-            for target in target.iter() {
+        let used = &mut used[module.package];
+        let requests = module.requests().map(|(r, targets)| (r, targets, false));
+        let type_requests = module
+            .type_requests()
+            .map(|(r, targets)| (r, targets, true));
+        for (r, targets, types_suffice) in requests.chain(type_requests) {
+            for target in targets.iter() {
                 match target {
                     Target::Package { name, .. } => {
                         let types = types_package(name);
-                        let is_declared =
-                            package.allowed.contains(name) || package.allowed.contains(&types);
+                        let is_declared = package.allowed.contains(name)
+                            || (types_suffice && package.allowed.contains(&types));
                         if name != &package.name && !is_declared {
                             unlisted
                                 .entry((module.path.clone(), name.clone()))
                                 .or_insert(r.line);
                         }
-                        used[module.package].insert(name.clone());
-                        used[module.package].insert(types);
+                        used.insert(name.clone());
+                        used.insert(types);
                     }
                     Target::Builtin => {
-                        used[module.package].insert("@types/node".to_string());
+                        used.insert("@types/node".to_string());
                     }
-                    _ => {}
+                    Target::Path(_) | Target::External => {}
                 }
             }
         }
